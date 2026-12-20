@@ -8,14 +8,19 @@
 //!   `k8s.* <-> fabric.*` OTel, `FaultDomainTuple`), `FabricVirtualKubelet` (`fabric-vk`),
 //!   `FabricCsiPlugin` (`vol/k8s/<replica_id>`), `FabricCniPlugin`, and `K8sPodMicroVmBridge` (`1 Pod = 1 microVM`)
 
+pub mod docker_sock;
 pub mod k8s_adapters;
+pub mod k8s_manifests;
+pub mod macos_docker;
+pub mod oci_registry;
 pub mod shim_v2;
+pub mod ttrpc_shim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use fabric_schema::identity::{FabricId, HostId, derive_entity_id, derive_wg_vip};
+use fabric_schema::identity::{derive_entity_id, derive_wg_vip, FabricId, HostId};
 use fabric_schema::lease::{Digest32, StackReleaseSpec};
 use fabric_schema::runtime::{ArtifactRoot, MediaType, RuntimeId};
 use fabric_traits::{
@@ -23,17 +28,39 @@ use fabric_traits::{
     RuntimeHandle,
 };
 
+pub use docker_sock::{
+    DockerBuildBody, DockerBuildResponse, DockerCommitResponse, DockerContainerSummary,
+    DockerCreateBody, DockerCreateResponse, DockerSockServer, DockerUnixClient,
+};
 pub use k8s_adapters::{
     CniPodNetwork, CsiVolumeAttachment, FabricCniPlugin, FabricCsiPlugin, FabricDaemonSetAdapter,
     FabricDrainAction, FabricVirtualKubelet, K8sNodeTopologyLabels, K8sPodMicroVmBridge,
+};
+pub use k8s_manifests::{
+    render_cni_conflist_json, render_csi_driver_yaml, render_fabric_daemonset_yaml,
+    render_helm_chart,
+};
+pub use macos_docker::{
+    default_docker_socket_for_os, default_docker_socket_path, docker_host_env_value,
+    DockerBuildRouter, DockerExecutionRoute, DockerTargetPlatform, HostRuntimeCapabilities,
+    RemoteFleetPeer,
+};
+pub use oci_registry::{
+    sha256_digest_string, CosignEd25519Envelope, EstargzTocEntry, MockOciRegistryServer,
+    OciDescriptor, OciImageManifest, OciPullPolicy, OciRegistryClient, PulledOciArtifact,
+    OCI_CAS_CHUNK_BYTES,
 };
 pub use shim_v2::{
     BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest, ShimAdapterError,
     ShimContainerRecord,
 };
+pub use ttrpc_shim::{
+    TtrpcTaskClient, TtrpcTaskRequest, TtrpcTaskResponse, TtrpcTaskServer, TTRPC_MSG_REQUEST,
+    TTRPC_MSG_RESPONSE,
+};
 
-/// Crate revision aligned with Milestone M4 (`Spike S8` complete).
-pub const CONTRACT_REVISION: &str = "m4-ocishim-s8";
+/// Crate revision aligned with Milestone M11 (B5 live OCI, docker.sock, ttrpc, & K8s).
+pub const CONTRACT_REVISION: &str = "m11-ocishim-b5";
 
 #[derive(Debug, Clone)]
 struct SimPod {
@@ -229,7 +256,12 @@ impl ContainerRuntime for InMemoryContainerRuntime {
         Ok(())
     }
 
-    async fn publish_port(&self, pod_id: &str, port: u16, scope: LoopbackScope) -> FabricResult<()> {
+    async fn publish_port(
+        &self,
+        pod_id: &str,
+        port: u16,
+        scope: LoopbackScope,
+    ) -> FabricResult<()> {
         let mut pods = self
             .pods
             .lock()

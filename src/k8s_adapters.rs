@@ -11,8 +11,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use fabric_schema::identity::{
-    EntityId, FabricId, FaultDomainTuple, HostId, derive_entity_id, derive_nat64_cgnat_v4,
-    derive_wg_vip,
+    derive_entity_id, derive_nat64_cgnat_v4, derive_wg_vip, EntityId, FabricId, FaultDomainTuple,
+    HostId,
 };
 use fabric_traits::{ContainerRuntime, FabricError, FabricResult, LoopbackScope, RuntimeHandle};
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,9 @@ impl FabricDaemonSetAdapter {
     }
 
     /// Translate `k8s.*` resource/span attributes into `fabric.*` OTel conventions.
-    pub fn map_k8s_otel_to_fabric(k8s_attrs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    pub fn map_k8s_otel_to_fabric(
+        k8s_attrs: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (k, v) in k8s_attrs {
             let mapped_key = match k.as_str() {
@@ -83,7 +85,11 @@ impl FabricDaemonSetAdapter {
     }
 
     /// Translate `kubectl drain <node>` into a `fabric drain` action.
-    pub fn translate_kubectl_drain(&self, node_name: &str, borrow: bool) -> FabricResult<FabricDrainAction> {
+    pub fn translate_kubectl_drain(
+        &self,
+        node_name: &str,
+        borrow: bool,
+    ) -> FabricResult<FabricDrainAction> {
         let map = self
             .registered_nodes
             .lock()
@@ -200,7 +206,11 @@ impl FabricCsiPlugin {
     }
 
     /// Re-attach CAS volume across hosts during live WAN Pod migration (zero storage copy!).
-    pub fn migrate_volume_wan(&self, volume_id: &str, new_host: HostId) -> FabricResult<CsiVolumeAttachment> {
+    pub fn migrate_volume_wan(
+        &self,
+        volume_id: &str,
+        new_host: HostId,
+    ) -> FabricResult<CsiVolumeAttachment> {
         let mut vols = self
             .volumes
             .lock()
@@ -261,7 +271,11 @@ impl FabricCniPlugin {
     }
 
     /// Move an active Pod's CNI routing binding cleanly to `dst_host`, keeping its identical `wg_vip`!
-    pub fn migrate_pod_network(&self, pod_id: &str, dst_host: HostId) -> FabricResult<CniPodNetwork> {
+    pub fn migrate_pod_network(
+        &self,
+        pod_id: &str,
+        dst_host: HostId,
+    ) -> FabricResult<CniPodNetwork> {
         let mut guard = self
             .allocations
             .lock()
@@ -301,10 +315,11 @@ impl<C: ContainerRuntime> K8sPodMicroVmBridge<C> {
         let net = self.cni.add_pod_network(pod_id, host_id)?;
         let vol = if let Some(rep) = pvc_replica_id {
             let published = self.csi.controller_publish_volume(rep, host_id)?;
-            Some(
-                self.csi
-                    .node_stage_and_publish(&published.volume_id, pod_id, "/var/lib/pod/data")?,
-            )
+            Some(self.csi.node_stage_and_publish(
+                &published.volume_id,
+                pod_id,
+                "/var/lib/pod/data",
+            )?)
         } else {
             None
         };

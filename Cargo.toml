@@ -7,15 +7,21 @@ repository = "https://github.com/ExaDev/ocishim"
 description = "containerd-shim-fabric-v2 Plugin & Kubernetes Adapters for Fabric"
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
 async-trait = "0.1"
 blake3 = "1.5"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+minicbor = { version = "0.25", features = ["alloc", "derive"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

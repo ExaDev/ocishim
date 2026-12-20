@@ -208,16 +208,17 @@ async fn spike_s8_bidirectional_k8s_daemonset_vk_csi_cni_and_1_pod_1_microvm() {
 
     // Virtual Kubelet (`fabric-vk`) burst + CoreDNS <-> `.fabric.internal` bridge!
     let vk = FabricVirtualKubelet::default();
-    vk.register_cluster_service_alias(
-        "llm.ai.svc.cluster.local",
-        "llm.ai.fabric.internal",
-    );
+    vk.register_cluster_service_alias("llm.ai.svc.cluster.local", "llm.ai.fabric.internal");
     assert_eq!(
-        vk.resolve_service_bridge("llm.ai.svc.cluster.local").as_deref(),
+        vk.resolve_service_bridge("llm.ai.svc.cluster.local")
+            .as_deref(),
         Some("llm.ai.fabric.internal")
     );
     vk.burst_schedule_pod("vk-fabric-eu", "pod-uid-99").unwrap();
-    assert_eq!(vk.scheduled_pods("vk-fabric-eu"), vec!["pod-uid-99".to_string()]);
+    assert_eq!(
+        vk.scheduled_pods("vk-fabric-eu"),
+        vec!["pod-uid-99".to_string()]
+    );
 
     // 2. K8s-on-Fabric: `1 Pod = 1 microVM`, `-EXDEV` emptyDir, live ConfigMap/Secret swap, CSI/CNI WAN move!
     let rt = Arc::new(InMemoryContainerRuntime::new(h1, fab));
@@ -227,7 +228,12 @@ async fn spike_s8_bidirectional_k8s_daemonset_vk_csi_cni_and_1_pod_1_microvm() {
     let bridge = K8sPodMicroVmBridge::new(Arc::clone(&rt), Arc::clone(&csi), Arc::clone(&cni));
 
     let (_handle, net1, vol1) = bridge
-        .create_pod("pod-uid-42", "registry.k8s.io/pause-app:v1", Some("pvc-99"), h1)
+        .create_pod(
+            "pod-uid-42",
+            "registry.k8s.io/pause-app:v1",
+            Some("pvc-99"),
+            h1,
+        )
         .await
         .unwrap();
     assert!(!net1.l4_cross_host_offload);

@@ -98,7 +98,10 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
 
     /// Resolve image, validate BuildKit secrets, spawn microVM (no nested dockerd), bind `-v` overlays,
     /// and publish ports defaulting to `LoopbackScope::Isolated`.
-    pub async fn create_and_start(&self, req: DockerRunRequest) -> FabricResult<ShimContainerRecord> {
+    pub async fn create_and_start(
+        &self,
+        req: DockerRunRequest,
+    ) -> FabricResult<ShimContainerRecord> {
         for sec in &req.secrets {
             sec.validate()?;
         }
@@ -158,13 +161,17 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
         secret.validate()?;
         let mut sec_map = BTreeMap::new();
         sec_map.insert(secret.id.clone(), value);
-        self.runtime.update_pod_secrets(container_id, sec_map).await?;
+        self.runtime
+            .update_pod_secrets(container_id, sec_map)
+            .await?;
         let mut map = self
             .containers
             .lock()
             .map_err(|_| FabricError::InvalidState("shim container lock poisoned".into()))?;
         let rec = map.get_mut(container_id).ok_or_else(|| {
-            FabricError::NotFound(ShimAdapterError::UnknownContainer(container_id.into()).to_string())
+            FabricError::NotFound(
+                ShimAdapterError::UnknownContainer(container_id.into()).to_string(),
+            )
         })?;
         rec.buildkit_secret_paths.push(secret.target_path);
         Ok(())
