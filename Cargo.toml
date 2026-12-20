@@ -7,16 +7,20 @@ repository = "https://github.com/ExaDev/ocishim"
 description = "containerd-shim-fabric-v2 Plugin & Kubernetes Adapters for Fabric"
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "09185abf1b430d69374c8572f09c9f52d46148d0" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "09185abf1b430d69374c8572f09c9f52d46148d0" }
 async-trait = "0.1"
+base64 = "0.22"
 blake3 = "1.5"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-minicbor = { version = "0.25", features = ["alloc", "derive"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+minicbor = { version = "2", features = ["alloc", "derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 

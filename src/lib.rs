@@ -9,6 +9,8 @@
 //!   `FabricCsiPlugin` (`vol/k8s/<replica_id>`), `FabricCniPlugin`, and `K8sPodMicroVmBridge` (`1 Pod = 1 microVM`)
 
 pub mod docker_sock;
+pub mod fabricd_runtime;
+pub mod initramfs;
 pub mod k8s_adapters;
 pub mod k8s_manifests;
 pub mod macos_docker;
@@ -30,8 +32,12 @@ use fabric_traits::{
 
 pub use docker_sock::{
     DockerBuildBody, DockerBuildResponse, DockerCommitResponse, DockerContainerSummary,
-    DockerCreateBody, DockerCreateResponse, DockerSockServer, DockerUnixClient,
+    DockerCreateBody, DockerCreateResponse, DockerHostConfig, DockerSockServer, DockerUnixClient,
 };
+pub use fabricd_runtime::{
+    DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, LiveContainerRunner, RunCommandSpec,
+};
+pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput};
 pub use k8s_adapters::{
     CniPodNetwork, CsiVolumeAttachment, FabricCniPlugin, FabricCsiPlugin, FabricDaemonSetAdapter,
     FabricDrainAction, FabricVirtualKubelet, K8sNodeTopologyLabels, K8sPodMicroVmBridge,
@@ -46,9 +52,9 @@ pub use macos_docker::{
     RemoteFleetPeer,
 };
 pub use oci_registry::{
-    sha256_digest_string, CosignEd25519Envelope, EstargzTocEntry, MockOciRegistryServer,
-    OciDescriptor, OciImageManifest, OciPullPolicy, OciRegistryClient, PulledOciArtifact,
-    OCI_CAS_CHUNK_BYTES,
+    parse_image_ref, sha256_digest_string, CosignEd25519Envelope, EstargzTocEntry,
+    MockOciRegistryServer, OciDescriptor, OciImageConfig, OciImageManifest, OciPullPolicy,
+    OciRegistryClient, PulledOciArtifact, RealPulledOciImage, OCI_CAS_CHUNK_BYTES,
 };
 pub use shim_v2::{
     BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest, ShimAdapterError,

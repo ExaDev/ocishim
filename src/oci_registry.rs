@@ -119,6 +119,135 @@ pub struct PulledOciArtifact {
     pub artifact_root: ArtifactRoot,
 }
 
+/// Subset of the OCI Image Config (`config` block inside the image config JSON blob).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciImageConfig {
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub env: Vec<String>,
+    pub working_dir: String,
+    pub architecture: String,
+    pub os: String,
+}
+
+/// Real OCI image pulled over HTTP/HTTPS with raw layer blobs retained for initramfs assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealPulledOciImage {
+    pub image_ref: String,
+    pub manifest_digest: String,
+    pub config: OciImageConfig,
+    pub layer_blobs: Vec<Vec<u8>>,
+    pub artifact: PulledOciArtifact,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciIndexDocument {
+    manifests: Vec<OciIndexEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciIndexEntry {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+    platform: Option<OciPlatformSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciPlatformSpec {
+    os: String,
+    architecture: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawOciConfigBlob {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    config: RawOciContainerConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawOciContainerConfig {
+    #[serde(rename = "Entrypoint", default)]
+    entrypoint: Option<Vec<String>>,
+    #[serde(rename = "Cmd", default)]
+    cmd: Option<Vec<String>>,
+    #[serde(rename = "Env", default)]
+    env: Option<Vec<String>>,
+    #[serde(rename = "WorkingDir", default)]
+    working_dir: Option<String>,
+}
+
+/// Normalize an OCI image reference (e.g. `alpine`, `alpine:3.20`, `docker.io/library/alpine`,
+/// `ghcr.io/org/app:v1`, `127.0.0.1:5000/repo:tag`) into `(registry_host, repository, reference)`.
+pub fn parse_image_ref(image: &str) -> (String, String, String) {
+    let trimmed = image.trim();
+    let (name_part, reference) = if let Some((n, d)) = trimmed.split_once('@') {
+        (n, d.to_string())
+    } else {
+        // Only treat `:` after the final `/` as a tag separator so registry ports survive.
+        let last_slash = trimmed.rfind('/').map_or(0, |i| i + 1);
+        if let Some(rel_colon) = trimmed[last_slash..].find(':') {
+            let idx = last_slash + rel_colon;
+            (&trimmed[..idx], trimmed[idx + 1..].to_string())
+        } else {
+            (trimmed, "latest".to_string())
+        }
+    };
+
+    let (registry, repo) = match name_part.split_once('/') {
+        Some((first, rest))
+            if first.contains('.') || first.contains(':') || first == "localhost" =>
+        {
+            let norm = if first == "docker.io" || first == "index.docker.io" {
+                "registry-1.docker.io"
+            } else {
+                first
+            };
+            (norm.to_string(), rest.to_string())
+        }
+        _ => ("registry-1.docker.io".to_string(), name_part.to_string()),
+    };
+
+    let final_repo = if registry == "registry-1.docker.io" && !repo.contains('/') {
+        format!("library/{repo}")
+    } else {
+        repo
+    };
+    (registry, final_repo, reference)
+}
+
+fn norm_arch(arch: &str) -> &str {
+    match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+fn parse_www_authenticate_bearer(header: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let rest = header.trim().strip_prefix("Bearer ")?;
+    let mut realm = None;
+    let mut service = None;
+    let mut scope = None;
+    for part in rest.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let val = v.trim().trim_matches('"').to_string();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "realm" => realm = Some(val),
+            "service" => service = Some(val),
+            "scope" => scope = Some(val),
+            _ => {}
+        }
+    }
+    realm.map(|r| (r, service, scope))
+}
+
 /// Pure-Rust HTTP/1.1 OCI Distribution v2 client (`GET /v2/<name>/manifests/<ref>` & blobs).
 #[derive(Debug, Clone)]
 pub struct OciRegistryClient {
@@ -270,6 +399,300 @@ impl OciRegistryClient {
             toc,
             cas_chunks,
             artifact_root,
+        })
+    }
+
+    /// Pull a real OCI image over HTTPS/HTTP (including Docker Hub Bearer token auth, multi-arch
+    /// manifest list resolution, blob redirects, SHA-256 verification, and image config parsing).
+    pub async fn pull_image_real(
+        &self,
+        image: &str,
+        target_os: &str,
+        target_arch: &str,
+        registry_override: Option<&str>,
+    ) -> FabricResult<RealPulledOciImage> {
+        let (parsed_registry, repository, reference) = parse_image_ref(image);
+        let base_url = if let Some(ov) = registry_override {
+            let trimmed = ov.trim_end_matches('/');
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                format!("http://{trimmed}")
+            }
+        } else if parsed_registry.starts_with("127.0.0.1")
+            || parsed_registry.starts_with("localhost")
+        {
+            format!("http://{parsed_registry}")
+        } else {
+            format!("https://{parsed_registry}")
+        };
+
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|e| FabricError::Transport(format!("build reqwest client: {e}")))?;
+
+        let mut bearer = self.bearer_token.clone();
+        let manifest_accept = concat!(
+            "application/vnd.oci.image.index.v1+json, ",
+            "application/vnd.docker.distribution.manifest.list.v2+json, ",
+            "application/vnd.oci.image.manifest.v1+json, ",
+            "application/vnd.docker.distribution.manifest.v2+json, ",
+            "application/json"
+        );
+        let manifest_url = format!("{base_url}/v2/{repository}/manifests/{reference}");
+        let (mut m_status, mut m_headers, mut m_bytes) =
+            reqwest_get(&http, &manifest_url, manifest_accept, bearer.as_deref()).await?;
+
+        if m_status == 401 && bearer.is_none() {
+            if let Some(chal) = m_headers.get("www-authenticate") {
+                if let Some((realm, service, scope)) = parse_www_authenticate_bearer(chal) {
+                    let mut tok_req = http.get(&realm);
+                    let mut qp = Vec::new();
+                    if let Some(s) = service {
+                        qp.push(("service", s));
+                    }
+                    if let Some(sc) = scope {
+                        qp.push(("scope", sc));
+                    }
+                    if !qp.is_empty() {
+                        tok_req = tok_req.query(&qp);
+                    }
+                    let tok_resp = tok_req.send().await.map_err(|e| {
+                        FabricError::Transport(format!("OCI auth token fetch: {e}"))
+                    })?;
+                    if !tok_resp.status().is_success() {
+                        return Err(FabricError::Denied(format!(
+                            "OCI bearer token exchange failed with HTTP {}",
+                            tok_resp.status()
+                        )));
+                    }
+                    let tok_json: serde_json::Value = tok_resp
+                        .json()
+                        .await
+                        .map_err(|e| FabricError::InvalidState(format!("OCI token JSON: {e}")))?;
+                    let tok = tok_json
+                        .get("token")
+                        .or_else(|| tok_json.get("access_token"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            FabricError::Denied("OCI auth response missing token field".into())
+                        })?;
+                    bearer = Some(tok.to_string());
+                    let retry =
+                        reqwest_get(&http, &manifest_url, manifest_accept, bearer.as_deref())
+                            .await?;
+                    m_status = retry.0;
+                    m_headers = retry.1;
+                    m_bytes = retry.2;
+                }
+            }
+        }
+
+        if m_status != 200 {
+            return Err(FabricError::Transport(format!(
+                "OCI manifest pull '{image}' ({manifest_url}) failed with HTTP {m_status} (-EIO)"
+            )));
+        }
+
+        // Resolve manifest index / list to the requested os/arch.
+        let want_arch = norm_arch(target_arch);
+        let want_os = target_os.to_ascii_lowercase();
+        let content_type = m_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let looks_like_index = content_type.contains("manifest.list")
+            || content_type.contains("image.index")
+            || serde_json::from_slice::<OciIndexDocument>(&m_bytes).is_ok();
+        let (final_manifest_headers, final_manifest_bytes) = if looks_like_index {
+            let idx: OciIndexDocument = serde_json::from_slice(&m_bytes)
+                .map_err(|e| FabricError::InvalidState(format!("parse OCI index JSON: {e}")))?;
+            let chosen = idx
+                .manifests
+                .iter()
+                .find(|m| {
+                    m.platform.as_ref().is_some_and(|p| {
+                        p.os.eq_ignore_ascii_case(&want_os)
+                            && norm_arch(&p.architecture).eq_ignore_ascii_case(want_arch)
+                    })
+                })
+                .ok_or_else(|| {
+                    FabricError::NotFound(format!(
+                        "image '{image}' has no manifest matching {want_os}/{want_arch}"
+                    ))
+                })?;
+            let plat_url = format!("{base_url}/v2/{repository}/manifests/{}", chosen.digest);
+            let (ps, ph, pb) =
+                reqwest_get(&http, &plat_url, &chosen.media_type, bearer.as_deref()).await?;
+            if ps != 200 {
+                return Err(FabricError::Transport(format!(
+                    "OCI platform manifest '{}' failed with HTTP {ps} (-EIO)",
+                    chosen.digest
+                )));
+            }
+            let actual = sha256_digest_string(&pb);
+            if actual != chosen.digest {
+                return Err(FabricError::Denied(format!(
+                    "OCI platform manifest digest mismatch: expected '{}', got '{actual}'",
+                    chosen.digest
+                )));
+            }
+            (ph, pb)
+        } else {
+            (m_headers, m_bytes)
+        };
+
+        let computed_digest = sha256_digest_string(&final_manifest_bytes);
+        if let Some(hdr_digest) = final_manifest_headers.get("docker-content-digest") {
+            if hdr_digest != &computed_digest {
+                return Err(FabricError::Denied(format!(
+                    "OCI manifest digest mismatch: header '{hdr_digest}' != computed '{computed_digest}'"
+                )));
+            }
+        }
+
+        let manifest: OciImageManifest = serde_json::from_slice(&final_manifest_bytes)
+            .map_err(|e| FabricError::InvalidState(format!("invalid OCI manifest JSON: {e}")))?;
+
+        let mut sig_verified = false;
+        if let Some(sig_json) = final_manifest_headers
+            .get("x-fabric-cosign-envelope")
+            .or_else(|| manifest.annotations.get("dev.exadev.fabric.cosign"))
+        {
+            let env: CosignEd25519Envelope = serde_json::from_str(sig_json)
+                .map_err(|e| FabricError::Denied(format!("malformed cosign envelope: {e}")))?;
+            let vk = self.trusted_cosign_key.as_ref().ok_or_else(|| {
+                FabricError::Denied("cosign envelope present but no trusted key configured".into())
+            })?;
+            env.verify(vk, &computed_digest)?;
+            sig_verified = true;
+        }
+        if self.policy == OciPullPolicy::SignedDigestOnly && !sig_verified {
+            return Err(FabricError::Denied(format!(
+                "image '{image}' rejected by SignedDigestOnly policy"
+            )));
+        }
+
+        // Fetch and verify config blob.
+        let cfg_url = format!(
+            "{base_url}/v2/{repository}/blobs/{}",
+            manifest.config.digest
+        );
+        let (cs, _, cfg_bytes) = reqwest_get(
+            &http,
+            &cfg_url,
+            "application/octet-stream",
+            bearer.as_deref(),
+        )
+        .await?;
+        if cs != 200 {
+            return Err(FabricError::Transport(format!(
+                "OCI config blob '{}' fetch failed with HTTP {cs} (-EIO)",
+                manifest.config.digest
+            )));
+        }
+        let actual_cfg_digest = sha256_digest_string(&cfg_bytes);
+        if actual_cfg_digest != manifest.config.digest {
+            return Err(FabricError::Denied(format!(
+                "OCI config digest mismatch: expected '{}', got '{actual_cfg_digest}'",
+                manifest.config.digest
+            )));
+        }
+        let raw_cfg: RawOciConfigBlob = serde_json::from_slice(&cfg_bytes)
+            .map_err(|e| FabricError::InvalidState(format!("invalid OCI config JSON: {e}")))?;
+        let config = OciImageConfig {
+            entrypoint: raw_cfg.config.entrypoint.unwrap_or_default(),
+            cmd: raw_cfg.config.cmd.unwrap_or_default(),
+            env: raw_cfg.config.env.unwrap_or_default(),
+            working_dir: raw_cfg.config.working_dir.unwrap_or_default(),
+            architecture: raw_cfg.architecture,
+            os: raw_cfg.os,
+        };
+
+        // Fetch and verify every layer blob.
+        let mut cas_chunks = BTreeMap::new();
+        let mut toc = Vec::with_capacity(manifest.layers.len());
+        let mut layer_blobs = Vec::with_capacity(manifest.layers.len());
+        let mut root_hasher = blake3::Hasher::new();
+        root_hasher.update(b"ocishim/erofs-estargz/v1");
+        root_hasher.update(computed_digest.as_bytes());
+        let mut total_size = 0u64;
+
+        for layer in &manifest.layers {
+            let blob_url = format!("{base_url}/v2/{repository}/blobs/{}", layer.digest);
+            let (bs, _, blob) = reqwest_get(
+                &http,
+                &blob_url,
+                "application/octet-stream",
+                bearer.as_deref(),
+            )
+            .await?;
+            if bs != 200 {
+                return Err(FabricError::Transport(format!(
+                    "OCI blob '{}' fetch failed with HTTP {bs} (-EIO)",
+                    layer.digest
+                )));
+            }
+            let actual_blob_digest = sha256_digest_string(&blob);
+            if actual_blob_digest != layer.digest {
+                return Err(FabricError::Denied(format!(
+                    "OCI layer digest mismatch: expected '{}', got '{actual_blob_digest}'",
+                    layer.digest
+                )));
+            }
+            let estargz_lazy = layer.media_type.contains("estargz")
+                || layer
+                    .annotations
+                    .contains_key("containerd.io/snapshot/stargz/toc.digest");
+            let erofs_ro_dax = !layer.media_type.contains("rw");
+
+            let mut chunk_digests = Vec::new();
+            for chunk in blob.chunks(OCI_CAS_CHUNK_BYTES) {
+                let d = *blake3::hash(chunk).as_bytes();
+                root_hasher.update(&d);
+                cas_chunks.insert(d, chunk.to_vec());
+                chunk_digests.push(d);
+            }
+            total_size = total_size.saturating_add(blob.len() as u64);
+            toc.push(EstargzTocEntry {
+                layer_digest: layer.digest.clone(),
+                media_type: layer.media_type.clone(),
+                estargz_lazy,
+                erofs_ro_dax,
+                byte_len: blob.len() as u64,
+                chunk_blake3_digests: chunk_digests,
+            });
+            layer_blobs.push(blob);
+        }
+
+        let root_hash = *root_hasher.finalize().as_bytes();
+        let artifact_root = ArtifactRoot {
+            root_hash,
+            media_type: MediaType(MediaType::OCI_IMAGE_MANIFEST.into()),
+            size_bytes: total_size,
+            manifest_cbor: final_manifest_bytes,
+            boot_payload: None,
+            extra: BTreeMap::from([(
+                "oci.manifest.digest".into(),
+                computed_digest.as_bytes().to_vec(),
+            )]),
+        };
+        let image_ref = format!("{repository}:{reference}");
+        Ok(RealPulledOciImage {
+            image_ref: image_ref.clone(),
+            manifest_digest: computed_digest.clone(),
+            config,
+            layer_blobs,
+            artifact: PulledOciArtifact {
+                image_ref,
+                manifest_digest: computed_digest,
+                signature_verified: sig_verified,
+                toc,
+                cas_chunks,
+                artifact_root,
+            },
         })
     }
 
@@ -567,6 +990,35 @@ pub fn sha256_digest_string(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     format!("sha256:{}", encode_hex(&h.finalize()))
+}
+
+async fn reqwest_get(
+    client: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    bearer: Option<&str>,
+) -> FabricResult<(u16, BTreeMap<String, String>, Vec<u8>)> {
+    let mut req = client.get(url).header("Accept", accept);
+    if let Some(tok) = bearer {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| FabricError::Transport(format!("OCI GET '{url}' failed (-EIO): {e}")))?;
+    let status = resp.status().as_u16();
+    let mut headers = BTreeMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(s) = v.to_str() {
+            headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| FabricError::Transport(format!("OCI read body '{url}' failed: {e}")))?
+        .to_vec();
+    Ok((status, headers, body))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

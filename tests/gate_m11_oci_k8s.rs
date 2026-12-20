@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
-//! Gate M11 (B5): End-to-end live OCI Registry (cosign + EROFS/eStargz), AF_UNIX docker.sock HTTP,
-//! AF_UNIX ttrpc containerd-shim-fabric-v2, macOS DOCKER_HOST + core.vz/Rosetta/Linux offload,
-//! and real K8s binaries (fabric-cni, fabric-csi, fabric-vk) + DaemonSet/Helm chart verification.
+//! Contract tests for M11 (B5): mock HTTP OCI Registry (cosign + EROFS/eStargz), AF_UNIX
+//! docker.sock HTTP against `InMemoryContainerRuntime`, AF_UNIX ttrpc containerd-shim-fabric-v2,
+//! macOS DOCKER_HOST routing, and K8s CLI/manifest/migration contracts.
+//!
+//! Real live microVM (`/dev/kvm`, `core.vz`), real network Docker Hub pull, and live `k3s`
+//! server checks live in `tests/gate_m11_live.rs` (ignored by default, gated by env vars).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -113,7 +116,13 @@ async fn gate_m11_1_live_oci_registry_cosign_estargz_docker_sock_and_ttrpc() {
     let create_payload = serde_json::to_vec(&DockerCreateBody {
         image: "exadev/alpine:3.20".into(),
         binds: vec!["/cas/vol/app:/workspace".into()],
-        exposed_ports: vec![8080],
+        exposed_ports: Some(serde_json::json!([8080])),
+        entrypoint: None,
+        cmd: None,
+        env: None,
+        working_dir: None,
+        tty: false,
+        host_config: None,
         confidential: false,
         secrets: Vec::new(),
     })
@@ -500,4 +509,141 @@ async fn gate_m11_3_k8s_binaries_cni_csi_vk_helm_and_pod_wan_migration() {
     assert_eq!(net_a.wg_vip, net_b.wg_vip);
     assert_eq!(net_b.host_id, host_b);
     assert_eq!(vol_b.unwrap().attached_host, host_b);
+}
+
+#[tokio::test]
+async fn gate_m11_4_docker_head_ping_and_streaming_wait_headers() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("docker-wait.sock");
+    let rt = Arc::new(InMemoryContainerRuntime::new(
+        HostId([0x44; 32]),
+        FabricId([0xfa, 0xb0, 0x01, 0x23, 0x45]),
+    ));
+    rt.insert_image("exadev/alpine:3.20", [0x55; 32]);
+    let shim = Arc::new(ContainerdShimFabricV2::new(rt));
+    let router = DockerBuildRouter::new(HostRuntimeCapabilities {
+        host_os: "linux".into(),
+        host_arch: "arm64".into(),
+        has_core_vz: false,
+        has_rosetta2: false,
+        has_linux_kvm: true,
+        local_confidential_tee: false,
+        prefer_remote_amd64_offload: false,
+        remote_linux_peers: Vec::new(),
+    });
+    let _srv = DockerSockServer::bind(&sock, shim, router)
+        .await
+        .expect("bind docker-wait.sock");
+
+    // 1. HEAD /_ping returns 200 with API-Version header and empty body.
+    let mut ping = UnixStream::connect(&sock).await.expect("connect ping");
+    ping.write_all(b"HEAD /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    ping.flush().await.unwrap();
+    let mut ping_resp = Vec::new();
+    ping.read_to_end(&mut ping_resp).await.unwrap();
+    let ping_str = String::from_utf8_lossy(&ping_resp);
+    let (ping_head, ping_body) = ping_str.split_once("\r\n\r\n").expect("split HEAD headers");
+    assert!(
+        ping_head.starts_with("HTTP/1.1 200 OK"),
+        "bad HEAD status: {ping_head}"
+    );
+    assert!(
+        ping_head.contains("API-Version: 1.45"),
+        "missing API-Version header: {ping_head}"
+    );
+    assert!(
+        ping_body.is_empty(),
+        "HEAD /_ping must have empty body, got {ping_body:?}"
+    );
+
+    // 2. Create container, call POST /wait?condition=removed BEFORE stopping/killing,
+    //    and verify 200 OK chunked headers arrive immediately prior to exit.
+    let dcli = DockerUnixClient::new(&sock);
+    let create_payload = serde_json::to_vec(&DockerCreateBody {
+        image: "exadev/alpine:3.20".into(),
+        binds: Vec::new(),
+        exposed_ports: None,
+        entrypoint: None,
+        cmd: None,
+        env: None,
+        working_dir: None,
+        tty: false,
+        host_config: None,
+        confidential: false,
+        secrets: Vec::new(),
+    })
+    .unwrap();
+    let (st, _) = dcli
+        .request(
+            "POST",
+            "/v1.55/containers/create?name=wait-ctr",
+            Some(&create_payload),
+        )
+        .await
+        .expect("create wait-ctr");
+    assert_eq!(st, 201);
+
+    let mut wait_stream = UnixStream::connect(&sock).await.expect("connect wait");
+    wait_stream
+        .write_all(
+            b"POST /v1.55/containers/wait-ctr/wait?condition=removed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    wait_stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(wait_stream);
+    let mut header_block = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "EOF before wait headers");
+            header_block.push_str(&line);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait headers must flush before container exits");
+    assert!(
+        header_block.starts_with("HTTP/1.1 200 OK"),
+        "bad wait status: {header_block}"
+    );
+    assert!(
+        header_block
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "wait response must use chunked encoding: {header_block}"
+    );
+
+    // Trigger container exit via POST /containers/{id}/kill and verify chunked JSON body arrives.
+    let (st, _) = dcli
+        .request("POST", "/v1.55/containers/wait-ctr/kill?signal=TERM", None)
+        .await
+        .expect("kill wait-ctr");
+    assert_eq!(st, 204);
+
+    let mut rest = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        reader.read_to_string(&mut rest),
+    )
+    .await
+    .expect("wait body must complete after kill")
+    .unwrap();
+    assert!(
+        rest.contains("\"StatusCode\":137"),
+        "expected StatusCode 137 in chunked wait body, got {rest:?}"
+    );
+    assert!(
+        rest.ends_with("\r\n0\r\n\r\n"),
+        "expected chunked terminator, got {rest:?}"
+    );
 }
