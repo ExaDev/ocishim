@@ -240,8 +240,8 @@ async fn gate_m11_live_macos_vz_docker_run() {
     caps.prefer_remote_amd64_offload = true;
     caps.remote_linux_peers.push(RemoteFleetPeer {
         host_id: fabric_schema::identity::HostId([0x86; 32]),
-        peer_name: "i5-x86-kvm".into(),
-        rpc_addr: "10.0.73.166:7443".into(),
+        peer_name: "linux-amd64-peer".into(),
+        rpc_addr: "192.0.2.5:7443".into(),
         arch: "amd64".into(),
         confidential_tee: false,
     });
