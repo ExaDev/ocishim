@@ -31,3 +31,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # A real containerd starts the shim and runs a container through it. `fabricd` and its microVM are a stand-in, since the guest needs a kernel and an image this repository does not have.
+  containerd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: containerd --version
+      - name: Run a container
+        env:
+          # containerd mounts root filesystems, so it and the shim run as root.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: cargo test --test containerd -- --ignored --nocapture
