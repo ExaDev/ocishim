@@ -1,6 +1,4 @@
-#![forbid(unsafe_code)]
-//! `containerd-shim-fabric-v2` executable serving framed `ttrpc` over `AF_UNIX`, backed by
-//! `fabricd` (`FabricDaemonRuntime`) rather than `InMemoryContainerRuntime`.
+//! Command line and server for Unix hosts.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,7 +48,7 @@ enum Cmd {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
+pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Version => {

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 //! Live hardware / fleet Gate M11 (B5) tests (ignored by default; selected by env vars).
 //!
 //! 1. `FABRIC_LIVE_M11_KVM=1`: pulls `docker.io/library/alpine` over HTTPS, starts
