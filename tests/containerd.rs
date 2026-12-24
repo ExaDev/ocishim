@@ -238,6 +238,12 @@ async fn containerd_runs_containers_through_the_shim() {
         (output.status.code(), output.stdout.as_slice()),
         (Some(7), b"c".as_slice())
     );
+    let exec = containerd
+        .fabricd
+        .requests(VM_SHELL)
+        .pop()
+        .expect("an exec");
+    assert_eq!(exec.field(11), shell.field(7));
     assert!(containerd.fabricd.is_running());
 
     containerd
@@ -294,18 +300,26 @@ async fn containerd_runs_containers_through_the_shim() {
     let shells = containerd.fabricd.requests(VM_SHELL).len();
     for id in ["pod", "web", "db"] {
         let annotation = "--annotation=io.kubernetes.cri.sandbox-id=pod";
-        containerd
-            .ctr(&["run", "-d", runtime, annotation, IMAGE, id, "serve", id])
-            .await;
+        let mut run = vec!["run", "-d", runtime, annotation];
+        if id == "db" {
+            run.push("--with-ns=pid:/proc/1/ns/pid");
+        }
+        run.extend([IMAGE, id, "serve", id]);
+        containerd.ctr(&run).await;
     }
     assert_eq!(
         containerd.fabricd.requests(VM_BOOT_INTERACTIVE).len(),
         boots + 1
     );
-    let commands: Vec<Value> = containerd.fabricd.requests(VM_SHELL)[shells..]
+    let shells = &containerd.fabricd.requests(VM_SHELL)[shells..];
+    let commands: Vec<Value> = shells.iter().map(|shell| shell.field(1).clone()).collect();
+    // One of its own for each, except for the one that was told to join.
+    let pids: Vec<_> = shells
         .iter()
-        .map(|shell| shell.field(1).clone())
+        .map(|shell| (shell.field(10), shell.field(11)))
         .collect();
+    let own = (&Value::Bool(true), &Value::Null);
+    assert_eq!(pids, [own, own, (&Value::Null, shells[0].field(7))]);
     assert_eq!(
         commands,
         ["pod", "web", "db"].map(|id| common::texts(&["serve", id]))

@@ -21,7 +21,7 @@ fn ctx() -> Context {
     with_duration(PATIENCE)
 }
 
-/// `print` writes its arguments and ends, `holds` compares a file it sees with its arguments, `trap` survives signals, and anything else stays until it is ended.
+/// `print` writes its arguments and ends, `holds` compares a file it sees with its arguments, `ps` prints the processes it sees, `signal` sends one to a process it sees, `trap` survives signals, and anything else stays until it is ended.
 fn guests(args: &[String]) -> Guest {
     match args.first().map(String::as_str) {
         Some("print") => Guest::Print {
@@ -30,6 +30,11 @@ fn guests(args: &[String]) -> Guest {
             exit_code: 7,
         },
         Some("trap") => Guest::Trap,
+        Some("ps") => Guest::Processes,
+        Some("signal") => Guest::Signal {
+            number: args[1].parse().expect("a signal"),
+            command: args[2].clone(),
+        },
         Some("holds") => Guest::Holds {
             path: args[1].clone(),
             content: args[2].clone(),
@@ -102,11 +107,42 @@ impl Pod {
         assert_eq!(self.event().await, format!("/tasks/start {id}"));
     }
 
+    /// Run the container `id`, whose configuration lists `namespaces`.
+    async fn run_in(&mut self, id: &str, args: &[&str], namespaces: serde_json::Value) {
+        let bundle = Bundle::named(self.dir.path(), id);
+        bundle.configure(|config| {
+            config["process"]["args"] = json!(args);
+            config["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
+            config["linux"]["namespaces"] = namespaces;
+        });
+        self.create_in(&bundle, id).await.expect("create");
+        assert_eq!(self.event().await, format!("/tasks/create {id} "));
+        self.try_start(id, "").await.expect("start");
+        assert_eq!(self.event().await, format!("/tasks/start {id}"));
+    }
+
+    /// What an exec in the container `id` sees of the processes in the guest, itself left out.
+    async fn processes(&mut self, id: &str) -> Vec<String> {
+        let exec_id = format!("ps-{}", self.shells().len());
+        let log = self.dir.path().join(&exec_id);
+        self.exec_to(id, &exec_id, &["ps"], log.display().to_string())
+            .await;
+        assert_eq!(self.event().await, format!("/tasks/exit {id} {exec_id} 0"));
+        let seen = std::fs::read_to_string(log).expect("output");
+        let others = seen.lines().filter(|line| *line != "ps");
+        others.map(str::to_string).collect()
+    }
+
     async fn exec(&mut self, id: &str, exec_id: &str, args: &[&str]) {
+        self.exec_to(id, exec_id, args, String::new()).await;
+    }
+
+    async fn exec_to(&mut self, id: &str, exec_id: &str, args: &[&str], stdout: String) {
         let request = api::ExecProcessRequest {
             id: id.into(),
             exec_id: exec_id.into(),
             spec: MessageField::some(exec_spec(args)),
+            stdout,
             ..Default::default()
         };
         self.shim.client.exec(ctx(), &request).await.expect("exec");
@@ -249,6 +285,80 @@ async fn a_container_of_a_pod_runs_in_its_own_image() {
     // The first process of a container too, and not only its execs.
     pod.run("job", &["holds", "/only-job", "job"]).await;
     assert_eq!(pod.event().await, "/tasks/exit job job 0");
+}
+
+/// The PID namespace that `shell` asks for: whether it is one of its own, and the command whose namespace it is otherwise.
+fn pids(shell: &Request) -> (&Value, &Value) {
+    (shell.field(10), shell.field(11))
+}
+
+const OWN: (&Value, &Value) = (&Value::Bool(true), &Value::Null);
+/// That of the guest agent.
+const GUEST: (&Value, &Value) = (&Value::Null, &Value::Null);
+
+#[tokio::test]
+async fn each_container_of_a_pod_sees_its_own_processes() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve", "web"]).await;
+    pod.run("db", &["serve", "db"]).await;
+    for shell in pod.shells() {
+        assert_eq!(pids(&shell), OWN);
+    }
+    for (id, process) in [("pod", "pause"), ("web", "serve web"), ("db", "serve db")] {
+        assert_eq!(pod.processes(id).await, [process], "in {id}");
+    }
+}
+
+/// As `kubectl exec` does with `kill`.
+#[tokio::test]
+async fn an_exec_signals_the_processes_of_its_container_and_no_other() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve", "web"]).await;
+    pod.run("db", &["serve", "db"]).await;
+    pod.exec("db", "miss", &["signal", "15", "serve web"]).await;
+    assert_eq!(pod.event().await, "/tasks/exit db miss 1");
+    pod.exec("web", "hit", &["signal", "15", "serve web"]).await;
+    assert_eq!(pod.event().await, "/tasks/exit web hit 0");
+    assert_eq!(pod.event().await, "/tasks/exit web web 143");
+    assert!(pod.is_task_running("db").await);
+}
+
+/// What the CRI plugin of containerd writes for `shareProcessNamespace`. The path names the process of the shim, which stands for the sandbox.
+#[tokio::test]
+async fn containers_that_share_the_process_namespace_of_their_pod_see_each_other() {
+    let mut pod = Pod::running().await;
+    let shared = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+    pod.run_in("web", &["serve", "web"], shared.clone()).await;
+    pod.run_in("db", &["serve", "db"], shared).await;
+    pod.run("apart", &["serve", "apart"]).await;
+
+    let [sandbox, web, db, apart] = pod.shells().try_into().expect("four processes");
+    let joined = (&Value::Null, sandbox.field(7));
+    assert_eq!(
+        [&sandbox, &web, &db, &apart].map(pids),
+        [OWN, joined, joined, OWN]
+    );
+    for id in ["pod", "web", "db"] {
+        let seen = pod.processes(id).await;
+        assert_eq!(seen, ["pause", "serve db", "serve web"], "in {id}");
+    }
+    assert_eq!(pod.processes("apart").await, ["serve apart"]);
+    let exec = pod.shells().into_iter().nth(5).expect("an exec in web");
+    assert_eq!(pids(&exec), (&Value::Null, web.field(7)));
+}
+
+/// What the CRI plugin of containerd writes for `hostPID`, whose host is the microVM.
+#[tokio::test]
+async fn a_pod_in_the_process_namespace_of_its_host_has_that_of_the_microvm() {
+    let mut pod = Pod::none().await;
+    pod.run_in("pod", &["pause"], json!([])).await;
+    let joined = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+    pod.run_in("web", &["serve", "web"], joined).await;
+    pod.run_in("db", &["serve", "db"], json!([])).await;
+    let [sandbox, _, db] = pod.shells().try_into().expect("three processes");
+    assert_eq!([&sandbox, &db].map(pids), [GUEST, GUEST]);
+    let seen = pod.processes("web").await;
+    assert_eq!(seen, ["pause", "serve db", "serve web"]);
 }
 
 /// A container can leave a set-user-ID program of root in its files.
