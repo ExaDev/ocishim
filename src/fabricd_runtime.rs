@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 
 use crate::guest_exec::{
     environment, read_frame, route, write_frame, ExecOutput, ExecProcess, ExecRoute, ExecSession,
-    GuestCommand, TerminalSize,
+    GuestCommand, PidNamespace, TerminalSize,
 };
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
@@ -132,6 +132,11 @@ enum WireReq {
         process: ProcessAttributes,
         #[n(9)]
         root: Option<String>,
+        /// `fabricd` refuses a request with this and `join_pid_namespace`.
+        #[n(10)]
+        pid_namespace: Option<bool>,
+        #[n(11)]
+        join_pid_namespace: Option<GuestExecId>,
     },
     #[n(36)]
     VmSignal {
@@ -146,8 +151,14 @@ enum WireReq {
     },
 }
 
-/// The names of what this runtime sends that an older `fabricd` would skip: the state of a process, `VmSignal` with the ids it takes, and the root of a command.
-const NEEDED: [&str; 3] = ["process_state", "vm_signal", "exec_root"];
+/// The names of what this runtime sends that an older `fabricd` would skip: the state of a process, `VmSignal` with the ids it takes, and the root and PID namespace of a command.
+const NEEDED: [&str; 5] = [
+    "process_state",
+    "vm_signal",
+    "exec_root",
+    "pid_namespace",
+    "join_pid_namespace",
+];
 
 /// The part of `fabric_node::daemon::DaemonStatusReport` this runtime reads.
 #[derive(Debug, Clone, Decode)]
@@ -598,14 +609,22 @@ impl FabricDaemonRuntime {
         Some(process)
     }
 
-    /// Start a process whose input and output are streamed, on a terminal when `terminal` is given. The id returned with its stream is what [`Self::signal_exec`] takes.
+    /// Start a process whose input and output are streamed, on a terminal when `terminal` is given. The id returned with its stream is what [`Self::signal_exec`] and [`PidNamespace::Of`] take.
+    ///
+    /// Fails when `pids` names a process that is not running.
     pub async fn open_shell(
         &self,
         pod_id: &str,
         command: GuestCommand,
+        pids: PidNamespace,
         terminal: Option<TerminalSize>,
     ) -> FabricResult<([u8; 16], ExecSession)> {
         command.validate()?;
+        let (pid_namespace, join_pid_namespace) = match pids {
+            PidNamespace::Guest => (None, None),
+            PidNamespace::Own => (Some(true), None),
+            PidNamespace::Of(exec_id) => (None, Some(GuestExecId(exec_id))),
+        };
         let exec_id = self.next_exec_id(pod_id).await?;
         let request = WireReq::VmShell {
             vm_id_hex: self.vm_of(pod_id).await?,
@@ -618,6 +637,8 @@ impl FabricDaemonRuntime {
             exec_id: GuestExecId(exec_id),
             process: command.process,
             root: command.root,
+            pid_namespace,
+            join_pid_namespace,
         };
         let mut stream = self.connect().await?;
         write_frame(&mut stream, &request).await?;
@@ -659,7 +680,7 @@ impl FabricDaemonRuntime {
         }
     }
 
-    /// Fail with `Unsupported` unless `fabricd` reports everything in [`NEEDED`]. It skips a field it does not know, and would run a command as root or in another container's files.
+    /// Fail with `Unsupported` unless `fabricd` reports everything in [`NEEDED`]. It skips a field it does not know, and would run a command as root, in another container's files or among its processes.
     async fn require_capabilities(&self) -> FabricResult<()> {
         let known = match self.rpc(&WireReq::Status).await? {
             WireResp::Status(status) => status.capabilities.unwrap_or_default(),
@@ -983,7 +1004,9 @@ impl ContainerRuntime for FabricDaemonRuntime {
                 (exec_id, process)
             }
             ExecRoute::Stream(terminal) => {
-                let (exec_id, session) = self.open_shell(pod_id, command, terminal).await?;
+                let (exec_id, session) = self
+                    .open_shell(pod_id, command, PidNamespace::Guest, terminal)
+                    .await?;
                 (exec_id, ExecProcess::Running(session))
             }
         };

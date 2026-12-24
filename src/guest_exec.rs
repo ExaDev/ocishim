@@ -44,6 +44,17 @@ impl GuestCommand {
     }
 }
 
+/// The PID namespace a process starts in, which its `/proc` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidNamespace {
+    /// That of the guest agent.
+    Guest,
+    /// One of its own, whose first process it is. The kernel protects it from signals it does not handle, except `SIGKILL` and `SIGSTOP`, and kills everything in the namespace when it ends.
+    Own,
+    /// That of the running process with this id.
+    Of([u8; 16]),
+}
+
 /// What a process that has ended left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {

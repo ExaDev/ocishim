@@ -23,11 +23,11 @@ use super::proto::{
 };
 use super::rootfs;
 use super::share::Share;
-use super::spec::{self, Command, Place};
+use super::spec::{self, Command, Pids, Place};
 use super::stdio::{Input, Output, StdioPaths};
 use super::ttrpc::{Code, Service};
 use crate::fabricd_runtime::FabricDaemonRuntime;
-use crate::guest_exec::{ExecEvent, ExecEvents, ExecInput};
+use crate::guest_exec::{ExecEvent, ExecEvents, ExecInput, PidNamespace};
 use crate::initramfs::Rootfs;
 
 /// The service names this shim answers to. containerd uses the one of the version the shim reported when it was started.
@@ -131,6 +131,7 @@ struct MicroVm {
 struct Task {
     bundle: PathBuf,
     init: Arc<Process>,
+    pids: Pids,
     execs: Mutex<BTreeMap<String, Arc<Process>>>,
     /// Whether the container is ending, so that no more execs may start.
     ending: AtomicBool,
@@ -246,6 +247,17 @@ fn no_sandbox(id: &str) -> Status {
         Code::FailedPrecondition,
         format!("the sandbox '{id}' is not running"),
     )
+}
+
+/// The PID namespace of `process`, for another to start in. The guest refuses that once `process` has ended.
+fn pids_with(process: &Process) -> Result<PidNamespace, Status> {
+    let guest_id = process.guest_id.get().ok_or_else(|| {
+        Status::new(
+            Code::FailedPrecondition,
+            format!("{} has not been started", process.container_id),
+        )
+    })?;
+    Ok(PidNamespace::Of(*guest_id))
 }
 
 /// Run `work`, which waits for the disk, without holding up the other calls.
@@ -384,6 +396,7 @@ impl Shared {
                     terminal: request.terminal,
                 },
             )),
+            pids: container.pids,
             execs: Mutex::default(),
             ending: AtomicBool::new(false),
             vm,
@@ -399,6 +412,15 @@ impl Shared {
             .filter(|task| !task.is_guest() && task.vm.share.is_some())
             .map(|task| Arc::clone(&task.vm))
             .ok_or_else(|| no_sandbox(sandbox))
+    }
+
+    /// The PID namespace the first process of `task` is to start in.
+    async fn pids_of(&self, task: &Task) -> Result<PidNamespace, Status> {
+        match task.pids {
+            Pids::Guest => Ok(PidNamespace::Guest),
+            Pids::Own => Ok(PidNamespace::Own),
+            Pids::Sandbox => pids_with(&self.task(&task.vm.owner).await?.init),
+        }
     }
 
     async fn boot(
@@ -486,12 +508,17 @@ impl Shared {
             .stdio
             .terminal
             .then(|| terminal.unwrap_or(crate::guest_exec::DEFAULT_TERMINAL));
+        let pids = if request.exec_id.is_empty() {
+            self.pids_of(&task).await?
+        } else {
+            pids_with(&task.init)?
+        };
         let stdin = Input::open(&process.stdio.stdin)?;
         let stdout = Output::open(&process.stdio.stdout).await?;
         let stderr = Output::open(&process.stdio.stderr).await?;
         let (guest_id, session) = self
             .runtime
-            .open_shell(&task.vm.owner, guest, terminal)
+            .open_shell(&task.vm.owner, guest, pids, terminal)
             .await?;
         process.guest_id.get_or_init(|| guest_id);
         let (mut input, output) = session.split();
