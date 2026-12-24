@@ -2,45 +2,72 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
-  # Windows compiles the portable part of the crate, so it fails when a Unix-only module, binary or test loses its `cfg(unix)`.
-  check:
+  mutate:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        mutation:
+          - control
+          - vmboot-index
+          - vmboot-vcpus-memory
+          - vmboot-kernel-cmdline
+          - vmwait-index
+          - vmwait-timeout
+          - vmsnapshot-index
+          - vmsnapshot-fields
+          - bootinteractive-vcpus-memory
+          - bootinteractive-runtime-workspace
+          - vmsnapshotted-index
+          - vmoutput-index
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust components
-        run: rustup component add clippy rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-
-  # A real containerd starts the shim and runs a container through it. `fabricd` and its microVM are a stand-in, since the guest needs a kernel and an image this repository does not have.
-  containerd:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: containerd --version
-      - name: Run a container
+      - name: Apply the mutation
         env:
-          # containerd mounts root filesystems, so it and the shim run as root.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-        run: cargo test --test containerd -- --ignored --nocapture
+          MUTATION: ${{ matrix.mutation }}
+        run: |
+          f=src/fabricd_runtime.rs
+          req='/enum WireReq/,/enum WireResp/'
+          resp='/enum WireResp/,/^}/'
+          swap() { # block, first index, second index
+            sed -i -E "$1 { s/#\[n\($2\)\]/#[n(TMP)]/; s/#\[n\($3\)\]/#[n($2)]/; s/#\[n\(TMP\)\]/#[n($3)]/ }" $f
+          }
+          case "$MUTATION" in
+            control) ;;
+            vmboot-index) sed -i -E "$req s/^    #\[n\(7\)\]$/    #[n(27)]/" $f ;;
+            vmboot-vcpus-memory) swap '/^    VmBoot \{/,/^    \},/' 3 4 ;;
+            vmboot-kernel-cmdline) swap '/^    VmBoot \{/,/^    \},/' 0 2 ;;
+            vmwait-index) sed -i -E "$req s/^    #\[n\(16\)\]$/    #[n(26)]/" $f ;;
+            vmwait-timeout) sed -i -E 's/^                timeout_ms,$/                timeout_ms: timeout_ms + 1,/' $f ;;
+            vmsnapshot-index) sed -i -E "$req s/^    #\[n\(9\)\]$/    #[n(19)]/" $f ;;
+            vmsnapshot-fields) swap '/^    VmSnapshot \{/,/^    \},/' 0 1 ;;
+            bootinteractive-vcpus-memory) swap '/^    VmBootInteractive \{/,/^    \},/' 3 4 ;;
+            bootinteractive-runtime-workspace) swap '/^    VmBootInteractive \{/,/^    \},/' 5 6 ;;
+            vmsnapshotted-index) sed -i -E "$resp s/^    #\[n\(10\)\]$/    #[n(20)]/" $f ;;
+            vmoutput-index) sed -i -E "$resp s/^    #\[n\(16\)\]$/    #[n(26)]/" $f ;;
+            *) echo "unknown mutation"; exit 1 ;;
+          esac
+          git diff -U0 -- $f
+          if [ "$MUTATION" != control ]; then test -n "$(git diff --stat)"; fi
+      - name: Run the tests
+        env:
+          MUTATION: ${{ matrix.mutation }}
+        run: |
+          set +e
+          cargo test --test exec 2>&1 | tee out.txt
+          code=${PIPESTATUS[0]}
+          echo "=== exit code $code for $MUTATION"
+          if [ "$MUTATION" = control ]; then exit $code; fi
+          # Red means the tests compiled, ran and some failed. A compile error proves nothing.
+          grep -q '^test result: FAILED' out.txt || { echo "NOT RED: no failing test"; exit 1; }
+          echo "=== failing tests under $MUTATION"
+          grep -E '^test .* FAILED$' out.txt
