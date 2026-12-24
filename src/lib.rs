@@ -18,6 +18,7 @@ pub mod k8s_manifests;
 pub mod macos_docker;
 pub mod oci_registry;
 pub mod shim_v2;
+pub mod stack_bundle;
 #[cfg(unix)]
 pub mod ttrpc_shim;
 
@@ -65,6 +66,7 @@ pub use shim_v2::{
     captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
     ShimAdapterError, ShimContainerRecord,
 };
+pub use stack_bundle::{OciStackBundleSpec, OciStackNodeBundle, STACK_BUNDLE_MEDIA_TYPE};
 #[cfg(unix)]
 pub use ttrpc_shim::{
     TtrpcTaskClient, TtrpcTaskRequest, TtrpcTaskResponse, TtrpcTaskServer, TTRPC_MSG_REQUEST,

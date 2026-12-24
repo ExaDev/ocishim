@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::stack_bundle::{OciStackBundleSpec, STACK_BUNDLE_MEDIA_TYPE};
+
 /// Chunk size aligned with Fabric Layer 2 CAS (4 KiB).
 pub const OCI_CAS_CHUNK_BYTES: usize = 4096;
 
@@ -513,6 +515,37 @@ impl OciRegistryClient {
                 cas_chunks,
                 artifact_root,
             },
+        })
+    }
+
+    /// Pull the `StackRelease` bundle at `bundle_ref`.
+    ///
+    /// Digests and the signature policy apply as they do to images. Fails unless exactly one layer has the media type [`STACK_BUNDLE_MEDIA_TYPE`].
+    pub async fn pull_stack_bundle(
+        &self,
+        bundle_ref: &str,
+        registry_override: Option<&str>,
+    ) -> FabricResult<OciStackBundleSpec> {
+        let (registry, repository, reference) = parse_image_ref(bundle_ref);
+        let mut session = self.open_session(&registry, repository, registry_override)?;
+        let (headers, bytes) = session
+            .manifest(&reference, MediaType::OCI_IMAGE_MANIFEST)
+            .await?;
+        let (manifest, _) =
+            self.admit_manifest(bundle_ref, &headers, &bytes, &sha256_digest_string(&bytes))?;
+        let bundles: Vec<&OciDescriptor> = manifest
+            .layers
+            .iter()
+            .filter(|layer| layer.media_type == STACK_BUNDLE_MEDIA_TYPE)
+            .collect();
+        let [bundle] = bundles.as_slice() else {
+            return Err(FabricError::InvalidState(format!(
+                "'{bundle_ref}' has {} layers of type {STACK_BUNDLE_MEDIA_TYPE}, a bundle has exactly one",
+                bundles.len()
+            )));
+        };
+        serde_json::from_slice(&session.blob(bundle).await?).map_err(|e| {
+            FabricError::InvalidState(format!("invalid StackRelease bundle '{bundle_ref}': {e}"))
         })
     }
 
