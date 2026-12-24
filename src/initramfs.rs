@@ -20,10 +20,30 @@ const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
 
 #[derive(Debug, Clone)]
-enum FsEntry {
-    Dir { mode: u32 },
-    File { mode: u32, data: Vec<u8> },
-    Symlink { mode: u32, target: Vec<u8> },
+struct FsEntry {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    node: FsNode,
+}
+
+impl FsEntry {
+    fn of_root(mode: u32, node: FsNode) -> Self {
+        Self {
+            mode,
+            uid: 0,
+            gid: 0,
+            node,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FsNode {
+    Dir,
+    File(Vec<u8>),
+    /// The path the link holds.
+    Symlink(Vec<u8>),
 }
 
 /// Decoded output captured from a guest microVM serial console after running a [`GuestRunSpec`].
@@ -64,7 +84,7 @@ fn ensure_parent_dirs(tree: &mut BTreeMap<String, FsEntry>, rel_path: &str) {
         }
         cur.push_str(seg);
         tree.entry(cur.clone())
-            .or_insert(FsEntry::Dir { mode: 0o755 });
+            .or_insert(FsEntry::of_root(0o755, FsNode::Dir));
     }
 }
 
@@ -127,11 +147,28 @@ fn apply_oci_layer(tree: &mut BTreeMap<String, FsEntry>, layer_bytes: &[u8]) -> 
 
         let header_mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
         let kind = entry.header().entry_type();
+        let owner = |what: &str, id: std::io::Result<u64>| {
+            id.ok()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| {
+                    FabricError::InvalidState(format!(
+                        "'{rel}' in an OCI layer has no valid {what}"
+                    ))
+                })
+        };
+        let uid = owner("uid", entry.header().uid())?;
+        let gid = owner("gid", entry.header().gid())?;
+        let entry_of = |mode: u32, node: FsNode| FsEntry {
+            mode,
+            uid,
+            gid,
+            node,
+        };
 
         match kind {
             EntryType::Directory => {
                 ensure_parent_dirs(tree, &rel);
-                tree.insert(rel, FsEntry::Dir { mode: header_mode });
+                tree.insert(rel, entry_of(header_mode, FsNode::Dir));
             }
             EntryType::Regular | EntryType::GNUSparse | EntryType::Continuous => {
                 let mut data = Vec::new();
@@ -139,13 +176,7 @@ fn apply_oci_layer(tree: &mut BTreeMap<String, FsEntry>, layer_bytes: &[u8]) -> 
                     FabricError::InvalidState(format!("read tar file '{rel}': {e}"))
                 })?;
                 ensure_parent_dirs(tree, &rel);
-                tree.insert(
-                    rel,
-                    FsEntry::File {
-                        mode: header_mode,
-                        data,
-                    },
-                );
+                tree.insert(rel, entry_of(header_mode, FsNode::File(data)));
             }
             EntryType::Symlink => {
                 if let Some(link) = entry
@@ -156,10 +187,7 @@ fn apply_oci_layer(tree: &mut BTreeMap<String, FsEntry>, layer_bytes: &[u8]) -> 
                     ensure_parent_dirs(tree, &rel);
                     tree.insert(
                         rel,
-                        FsEntry::Symlink {
-                            mode: header_mode.max(0o777),
-                            target,
-                        },
+                        entry_of(header_mode.max(0o777), FsNode::Symlink(target)),
                     );
                 }
             }
@@ -190,7 +218,16 @@ fn pad4(buf: &mut Vec<u8>) {
     }
 }
 
-fn write_cpio_entry(out: &mut Vec<u8>, ino: u32, name: &str, mode: u32, nlink: u32, data: &[u8]) {
+/// Write one entry. `mode` includes the file type.
+fn write_cpio_entry(
+    out: &mut Vec<u8>,
+    ino: u32,
+    name: &str,
+    mode: u32,
+    (uid, gid): (u32, u32),
+    nlink: u32,
+    data: &[u8],
+) {
     let name_bytes = name.as_bytes();
     let namesize = name_bytes.len() + 1;
     let filesize = data.len();
@@ -199,8 +236,8 @@ fn write_cpio_entry(out: &mut Vec<u8>, ino: u32, name: &str, mode: u32, nlink: u
         magic = std::str::from_utf8(CPIO_MAGIC).unwrap_or("070701"),
         ino = ino,
         mode = mode,
-        uid = 0u32,
-        gid = 0u32,
+        uid = uid,
+        gid = gid,
         nlink = nlink,
         mtime = 0u32,
         filesize = filesize,
@@ -235,11 +272,11 @@ impl Rootfs {
 
     /// Read the tree under `dir`, following no symbolic links in it.
     ///
-    /// Devices, FIFOs and sockets are left out, as [`Self::from_layers`] leaves them out: the guest makes its own `/dev`. Owners are not kept, since an initramfs entry always belongs to root here.
+    /// Devices, FIFOs and sockets are left out, as [`Self::from_layers`] leaves them out: the guest makes its own `/dev`.
     #[cfg(unix)]
     pub fn from_dir(dir: &std::path::Path) -> FabricResult<Self> {
         use std::os::unix::ffi::OsStringExt;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let failed = |what: &str, path: &std::path::Path, e: std::io::Error| {
             FabricError::Transport(format!("{what} '{}': {e}", path.display()))
@@ -256,18 +293,24 @@ impl Rootfs {
                 let name = format!("{prefix}{name}");
                 let metadata = entry.metadata().map_err(|e| failed("stat", &path, e))?;
                 let mode = metadata.permissions().mode() & 0o7777;
+                let entry_of = |node: FsNode| FsEntry {
+                    mode,
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                    node,
+                };
                 if metadata.is_dir() {
                     pending.push((path, format!("{name}/")));
-                    tree.insert(name, FsEntry::Dir { mode });
+                    tree.insert(name, entry_of(FsNode::Dir));
                 } else if metadata.is_symlink() {
                     let target = std::fs::read_link(&path)
                         .map_err(|e| failed("read link", &path, e))?
                         .into_os_string()
                         .into_vec();
-                    tree.insert(name, FsEntry::Symlink { mode, target });
+                    tree.insert(name, entry_of(FsNode::Symlink(target)));
                 } else if metadata.is_file() {
                     let data = std::fs::read(&path).map_err(|e| failed("read", &path, e))?;
-                    tree.insert(name, FsEntry::File { mode, data });
+                    tree.insert(name, entry_of(FsNode::File(data)));
                 }
             }
         }
@@ -290,15 +333,12 @@ impl Rootfs {
         // Standard mountpoint directories required by Linux PID 1.
         for d in ["proc", "sys", "dev", "tmp", "run", "fabric"] {
             tree.entry(d.to_string())
-                .or_insert(FsEntry::Dir { mode: 0o755 });
+                .or_insert(FsEntry::of_root(0o755, FsNode::Dir));
         }
         // Embed guest PID 1 at /init (overwrite any image /init).
         tree.insert(
             "init".to_string(),
-            FsEntry::File {
-                mode: 0o755,
-                data: guest_init_bin.to_vec(),
-            },
+            FsEntry::of_root(0o755, FsNode::File(guest_init_bin.to_vec())),
         );
         if let Some(run_spec) = run_spec {
             let spec_rel = normalize_rel_path(GUEST_RUN_SPEC_PATH)
@@ -306,37 +346,30 @@ impl Rootfs {
             ensure_parent_dirs(&mut tree, &spec_rel);
             let spec_json = serde_json::to_vec(run_spec)
                 .map_err(|e| FabricError::InvalidState(format!("serialize GuestRunSpec: {e}")))?;
-            tree.insert(
-                spec_rel,
-                FsEntry::File {
-                    mode: 0o644,
-                    data: spec_json,
-                },
-            );
+            tree.insert(spec_rel, FsEntry::of_root(0o644, FsNode::File(spec_json)));
         }
 
         let mut out = Vec::new();
         let mut ino = 1u32;
         for (name, entry) in &tree {
-            match entry {
-                FsEntry::Dir { mode } => {
-                    write_cpio_entry(&mut out, ino, name, S_IFDIR | (*mode & !S_IFMT), 2, &[]);
-                }
-                FsEntry::File { mode, data } => {
+            let (file_type, nlink, data): (u32, u32, &[u8]) = match &entry.node {
+                FsNode::Dir => (S_IFDIR, 2, &[]),
+                FsNode::File(data) => {
                     if u32::try_from(data.len()).is_err() {
                         return Err(FabricError::Unsupported(format!(
                             "'{name}' is larger than an initramfs entry can be"
                         )));
                     }
-                    write_cpio_entry(&mut out, ino, name, S_IFREG | (*mode & !S_IFMT), 1, data);
+                    (S_IFREG, 1, data.as_slice())
                 }
-                FsEntry::Symlink { mode, target } => {
-                    write_cpio_entry(&mut out, ino, name, S_IFLNK | (*mode & !S_IFMT), 1, target);
-                }
-            }
+                FsNode::Symlink(target) => (S_IFLNK, 1, target.as_slice()),
+            };
+            let mode = file_type | (entry.mode & !S_IFMT);
+            let owner = (entry.uid, entry.gid);
+            write_cpio_entry(&mut out, ino, name, mode, owner, nlink, data);
             ino = ino.saturating_add(1);
         }
-        write_cpio_entry(&mut out, 0, "TRAILER!!!", 0, 1, &[]);
+        write_cpio_entry(&mut out, 0, "TRAILER!!!", 0, (0, 0), 1, &[]);
         Ok(out)
     }
 }
@@ -470,7 +503,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_directory_and_a_layer_with_the_same_files_make_the_same_initramfs() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("rootfs");
@@ -489,11 +522,15 @@ mod tests {
             .mode()
             & 0o7777;
         let mut from_dir = Rootfs::from_dir(&root).unwrap();
-        // A symbolic link's own mode means nothing and differs between hosts.
+        let owner = std::fs::metadata(&root).unwrap();
         for entry in from_dir.0.values_mut() {
-            if let FsEntry::Symlink { mode, .. } = entry {
-                assert_eq!(*mode, link_mode);
-                *mode = 0o777;
+            // The layer below belongs to root, and what a test may create belongs to its user.
+            assert_eq!((entry.uid, entry.gid), (owner.uid(), owner.gid()));
+            (entry.uid, entry.gid) = (0, 0);
+            // A symbolic link's own mode means nothing and differs between hosts.
+            if let FsNode::Symlink(_) = entry.node {
+                assert_eq!(entry.mode, link_mode);
+                entry.mode = 0o777;
             }
         }
         let layer = make_tar_gz(&[
@@ -512,6 +549,26 @@ mod tests {
             from_dir.into_initramfs(b"init", None).unwrap(),
             build_oci_initramfs(&[layer], b"init", None).unwrap()
         );
+    }
+
+    /// `newc` has the user and group in hexadecimal after the inode number and the mode.
+    #[test]
+    fn a_file_keeps_its_owner() {
+        let mut header = Header::new_gnu();
+        header.set_mode(0o700);
+        header.set_uid(1000);
+        header.set_gid(1001);
+        header.set_size(0);
+        let mut layer = Builder::new(Vec::new());
+        layer
+            .append_data(&mut header, "home", std::io::empty())
+            .unwrap();
+        let cpio = build_oci_initramfs(&[layer.into_inner().unwrap()], b"init", None).unwrap();
+        let name = cpio.windows(5).position(|w| w == b"home\0").unwrap();
+        let fields = &cpio[name - 110 + 6..name];
+        assert_eq!(&fields[8..32], b"000081c0000003e8000003e9");
+        let init = cpio.windows(5).position(|w| w == b"init\0").unwrap();
+        assert_eq!(&cpio[init - 110 + 22..init - 110 + 38], b"0000000000000000");
     }
 
     #[test]
