@@ -20,6 +20,7 @@ use super::events::Publisher;
 use super::log::Log;
 use super::proto::{BootstrapParams, BootstrapResult, DeleteResponse, RuntimeInfo, RuntimeVersion};
 use super::rootfs;
+use super::spec::sandbox_of;
 use super::task::{stop_left_over, TaskService};
 use super::ttrpc;
 use crate::fabricd_runtime::{FabricDaemonConfig, FabricDaemonRuntime};
@@ -244,11 +245,9 @@ impl Launch {
     }
 }
 
-/// The same socket for the same task of the same containerd, so that a second `start` finds the first.
-fn socket_path(dir: &Path, flags: &Flags) -> PathBuf {
-    let task = Path::new(&flags.address)
-        .join(&flags.namespace)
-        .join(&flags.id);
+/// The same socket for the same task or sandbox of the same containerd, so that a second `start` finds the first.
+fn socket_path(dir: &Path, flags: &Flags, id: &str) -> PathBuf {
+    let task = Path::new(&flags.address).join(&flags.namespace).join(id);
     let digest: String = Sha256::digest(task.as_os_str().as_encoded_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -272,7 +271,9 @@ fn start(flags: &Flags) -> Result<(), String> {
         std::env::var(TTRPC_ADDRESS).ok(),
     );
     let bundle = working_directory()?;
-    let socket = socket_path(&launch.socket_dir, flags);
+    let sandbox = sandbox_of(&bundle).map_err(|e| e.message)?;
+    let server = sandbox.as_deref().unwrap_or(&flags.id);
+    let socket = socket_path(&launch.socket_dir, flags, server);
     let address = format!("unix://{}", socket.display());
     let failed = |e: std::io::Error| format!("listen on '{}': {e}", socket.display());
 
@@ -283,6 +284,11 @@ fn start(flags: &Flags) -> Result<(), String> {
         .map_err(failed)?;
     if UnixStream::connect(&socket).is_ok() {
         return launch.print(&address);
+    }
+    if server != flags.id {
+        return Err(format!(
+            "the sandbox '{server}' of this container has no shim"
+        ));
     }
     remove_if_present(&socket).map_err(failed)?;
     let listener = UnixListener::bind(&socket).map_err(failed)?;
@@ -486,7 +492,7 @@ mod tests {
     /// The value is that of containerd's `shim.SocketAddress`: the hash of `/run/containerd/containerd.sock/default/box`.
     #[test]
     fn the_socket_name_is_a_hash_of_the_task() {
-        let path = socket_path(Path::new("/s"), &flags());
+        let path = socket_path(Path::new("/s"), &flags(), "box");
         let name = path.file_name().unwrap().to_str().unwrap();
         assert_eq!(
             name,

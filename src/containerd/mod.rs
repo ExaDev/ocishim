@@ -7,6 +7,7 @@ pub mod launch;
 pub mod log;
 pub mod proto;
 pub mod rootfs;
+pub mod share;
 pub mod spec;
 pub mod stdio;
 pub mod task;
