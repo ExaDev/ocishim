@@ -48,7 +48,7 @@ jobs:
             vmboot-kernel-cmdline) swap '/^    VmBoot \{/,/^    \},/' 0 2 ;;
             vmwait-index) sed -i -E "$req s/^    #\[n\(16\)\]$/    #[n(26)]/" $f ;;
             vmwait-timeout) sed -i -E 's/^                timeout_ms,$/                timeout_ms: timeout_ms + 1,/' $f ;;
-            vmsnapshot-index) sed -i -E "$req s/^    #\[n\(9\)\]$/    #[n(19)]/" $f ;;
+            vmsnapshot-index) sed -i -E "$req s/^    #\[n\(9\)\]$/    #[n(21)]/" $f ;;
             vmsnapshot-fields) swap '/^    VmSnapshot \{/,/^    \},/' 0 1 ;;
             bootinteractive-vcpus-memory) swap '/^    VmBootInteractive \{/,/^    \},/' 3 4 ;;
             bootinteractive-runtime-workspace) swap '/^    VmBootInteractive \{/,/^    \},/' 5 6 ;;
