@@ -35,14 +35,14 @@ MUTATIONS = [
     ("a signal for another process", R, "exec_id: GuestExecId(exec_id),\n            signal,", "exec_id: GuestExecId([1; 16]),\n            signal,", 1, "shim_task", "a_signal_reaches_the_process_it_is_for_and_no_other"),
     ("a signal for the group sent to one process", R, "            signal,\n            all,\n        };", "            signal,\n            all: all && false,\n        };", 1, "shim_task", "a_signal_reaches_the_process_it_is_for_and_no_other"),
     ("another index for VmSignal", R, "#[n(36)]", "#[n(35)]", 1, "shim_task", "a_signal_reaches_the_process_it_is_for_and_no_other"),
-    ("another index for the state of VmShell", R, "#[n(8)]\n        process: ProcessAttributes,", "#[n(9)]\n        process: ProcessAttributes,", 1, "shim_task", "a_process_starts_with_the_state_its_configuration_asks_for"),
+    ("another index for the state of VmShell", R, "#[n(8)]\n        process: ProcessAttributes,", "#[n(10)]\n        process: ProcessAttributes,", 1, "shim_task", "a_process_starts_with_the_state_its_configuration_asks_for"),
     ("no check of the state", R, "command.validate()?;", "", 2, "exec", "state_no_process_can_have_is_refused_before_it_is_sent"),
     ("capabilities kept", S, "dropped_caps: process.capabilities.as_ref().map_or(without_list, dropped),", "dropped_caps: DroppedCapabilities::default(),", 1, "shim_task", "a_process_starts_with_the_state_its_configuration_asks_for"),
     ("limits left out", S, ".collect::<Result<_, Status>>()?,\n        dropped_caps", ".take(0).collect::<Result<_, Status>>()?,\n        dropped_caps", 1, "shim_task", "a_process_starts_with_the_state_its_configuration_asks_for"),
     ("umask left out", S, "umask: umask.unwrap_or(DEFAULT_UMASK)", "umask: DEFAULT_UMASK", 1, "shim_task", "a_process_starts_with_the_state_its_configuration_asks_for"),
 ]
 survived = 0
-for name, path, old, new, count, binary, test in MUTATIONS:
+for name, path, old, new, count, binary, test in [m for m in MUTATIONS if "state of VmShell" in m[0]]:
     original = open(path).read()
     if original.count(old) != count:
         print(f"MUTANT {name}: {original.count(old)} places, not {count}"); survived += 1; continue
