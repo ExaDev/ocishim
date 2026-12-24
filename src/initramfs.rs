@@ -220,11 +220,11 @@ fn write_cpio_entry(out: &mut Vec<u8>, ino: u32, name: &str, mode: u32, nlink: u
 }
 
 /// Build a deterministic `cpio` `newc` initramfs image from ordered OCI layer blobs (tar or
-/// tar.gz), embedding `guest_init_bin` at `/init` and `run_spec` at [`GUEST_RUN_SPEC_PATH`].
+/// tar.gz), embedding `guest_init_bin` at `/init` and any `run_spec` at [`GUEST_RUN_SPEC_PATH`].
 pub fn build_oci_initramfs(
     layer_blobs: &[Vec<u8>],
     guest_init_bin: &[u8],
-    run_spec: &GuestRunSpec,
+    run_spec: Option<&GuestRunSpec>,
 ) -> FabricResult<Vec<u8>> {
     if guest_init_bin.is_empty() {
         return Err(FabricError::InvalidState(
@@ -249,18 +249,20 @@ pub fn build_oci_initramfs(
             data: guest_init_bin.to_vec(),
         },
     );
-    let spec_rel = normalize_rel_path(GUEST_RUN_SPEC_PATH)
-        .ok_or_else(|| FabricError::InvalidState("invalid GUEST_RUN_SPEC_PATH".into()))?;
-    ensure_parent_dirs(&mut tree, &spec_rel);
-    let spec_json = serde_json::to_vec(run_spec)
-        .map_err(|e| FabricError::InvalidState(format!("serialize GuestRunSpec: {e}")))?;
-    tree.insert(
-        spec_rel,
-        FsEntry::File {
-            mode: 0o644,
-            data: spec_json,
-        },
-    );
+    if let Some(run_spec) = run_spec {
+        let spec_rel = normalize_rel_path(GUEST_RUN_SPEC_PATH)
+            .ok_or_else(|| FabricError::InvalidState("invalid GUEST_RUN_SPEC_PATH".into()))?;
+        ensure_parent_dirs(&mut tree, &spec_rel);
+        let spec_json = serde_json::to_vec(run_spec)
+            .map_err(|e| FabricError::InvalidState(format!("serialize GuestRunSpec: {e}")))?;
+        tree.insert(
+            spec_rel,
+            FsEntry::File {
+                mode: 0o644,
+                data: spec_json,
+            },
+        );
+    }
 
     let mut out = Vec::new();
     let mut ino = 1u32;
@@ -383,7 +385,7 @@ mod tests {
             env: vec![("PATH".into(), "/bin".into())],
             cwd: "/".into(),
         };
-        let cpio = build_oci_initramfs(&[layer1, layer2], b"\x7fELFinit", &spec).unwrap();
+        let cpio = build_oci_initramfs(&[layer1, layer2], b"\x7fELFinit", Some(&spec)).unwrap();
         assert!(cpio.starts_with(b"070701"));
         assert!(cpio
             .windows(b"TRAILER!!!\0".len())

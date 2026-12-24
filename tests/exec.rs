@@ -1,0 +1,506 @@
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+//! Pod boot and `exec()` of the `fabricd` runtime, against a control socket that checks the wire form.
+
+mod common;
+
+use std::path::Path;
+
+use common::{
+    text, texts, FakeFabricd, Guest, Value, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL, VM_STOP,
+};
+use fabric_schema::exec::{
+    DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
+};
+use fabric_schema::otel::W3cTraceContext;
+use fabric_schema::runtime::ArtifactRoot;
+use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, LoopbackScope};
+use ocishim::{
+    captured_process_state, ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig,
+    FabricDaemonRuntime, MockOciRegistryServer, OciPullPolicy, OciRegistryClient,
+};
+
+const KERNEL: &[u8] = b"kernel";
+const GUEST_INIT: &[u8] = b"\x7fELF-guest-init";
+
+struct Host {
+    dir: tempfile::TempDir,
+    fabricd: FakeFabricd,
+    registry: MockOciRegistryServer,
+    runtime: FabricDaemonRuntime,
+}
+
+fn layer(path: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_size(u64::try_from(data.len()).expect("size"));
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_data(&mut header, path, data).expect("append");
+    tar.into_inner().expect("tar")
+}
+
+async fn host(guest: Guest) -> Host {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("vmlinux"), KERNEL).expect("kernel");
+    std::fs::write(dir.path().join("init"), GUEST_INIT).expect("init");
+    let registry = MockOciRegistryServer::start().await.expect("registry");
+    registry
+        .publish_image(
+            "library/app",
+            "v1",
+            vec![(
+                "application/vnd.oci.image.layer.v1.tar".into(),
+                layer("bin/app", b"app-binary"),
+                false,
+            )],
+            None,
+        )
+        .expect("publish");
+    let fabricd = FakeFabricd::start(dir.path(), guest);
+    let mut cfg = FabricDaemonConfig::host_default(fabricd.socket.clone());
+    cfg.kernel_path = Some(dir.path().join("vmlinux"));
+    cfg.guest_init_path = Some(dir.path().join("init"));
+    cfg.registry_endpoint = Some(registry.endpoint());
+    cfg.work_dir = dir.path().join("work");
+    let runtime = FabricDaemonRuntime::new(cfg);
+    Host {
+        dir,
+        fabricd,
+        registry,
+        runtime,
+    }
+}
+
+async fn host_with_pod(guest: Guest) -> Host {
+    let host = host(guest).await;
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    host.runtime
+        .create_pod_microvm("pod-1", &image)
+        .await
+        .expect("create pod");
+    host
+}
+
+fn spec(argv: &[&str]) -> ExecSpec {
+    ExecSpec {
+        argv: argv.iter().map(|s| (*s).to_string()).collect(),
+        env: vec![("LANG".into(), "C".into())],
+        cwd: "/srv".into(),
+        uid: 0,
+        gid: 0,
+        pty: false,
+        memoize_hermetic: false,
+        trace: None,
+        state: captured_process_state(),
+    }
+}
+
+fn work_files(host: &Host) -> usize {
+    std::fs::read_dir(host.dir.path().join("work")).map_or(0, Iterator::count)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Only an interactive microVM has the guest agent `exec()` talks to.
+#[tokio::test]
+async fn a_pod_boots_with_a_guest_agent_and_its_image() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let [boot] = host
+        .fabricd
+        .requests(VM_BOOT_INTERACTIVE)
+        .try_into()
+        .expect("one boot");
+    assert!(host.fabricd.requests(common::VM_BOOT).is_empty());
+
+    assert_eq!(
+        boot.field(0),
+        &text(&host.dir.path().join("vmlinux").display().to_string())
+    );
+    let Value::Text(initrd) = boot.field(1) else {
+        panic!("no initrd in {boot:?}");
+    };
+    let initrd = std::fs::read(Path::new(initrd)).expect("initrd exists while the pod runs");
+    assert!(contains(&initrd, b"bin/app\0"));
+    assert!(contains(&initrd, b"app-binary"));
+    assert!(contains(&initrd, GUEST_INIT));
+    assert!(
+        !contains(&initrd, b"run.json"),
+        "a run spec would power the pod off"
+    );
+    let Value::Text(cmdline) = boot.field(2) else {
+        panic!("no command line in {boot:?}");
+    };
+    assert!(!cmdline.contains("fabric.run="), "{cmdline}");
+    assert!(
+        !cmdline.contains("console="),
+        "fabricd knows its runtime's console: {cmdline}"
+    );
+    assert_eq!(boot.field(7), &Value::Bool(false), "rosetta");
+    assert_eq!(
+        boot.field(9),
+        &Value::Null,
+        "the image is the root, not a disk"
+    );
+
+    host.runtime.stop_container_vm("pod-1").await.expect("stop");
+    let [stop] = host.fabricd.requests(VM_STOP).try_into().expect("one stop");
+    assert_eq!(stop.fields, [text(VM_ID)]);
+    assert_eq!(work_files(&host), 0, "the initrd goes with the pod");
+}
+
+#[tokio::test]
+async fn a_pod_needs_an_image_this_runtime_pulled() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    let elsewhere: ArtifactRoot =
+        OciRegistryClient::new(host.registry.endpoint(), OciPullPolicy::Permissive)
+            .pull_image("library/app", "v1")
+            .await
+            .expect("pull with another client")
+            .artifact_root;
+    let err = host
+        .runtime
+        .create_pod_microvm("pod-1", &elsewhere)
+        .await
+        .expect_err("its layers are not here");
+    assert!(matches!(err, FabricError::NotFound(_)), "{err}");
+    assert!(host.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
+}
+
+#[tokio::test]
+async fn a_pod_id_is_used_once() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    let err = host
+        .runtime
+        .create_pod_microvm("pod-1", &image)
+        .await
+        .expect_err("the first microVM would be lost");
+    assert!(matches!(err, FabricError::InvalidState(_)), "{err}");
+    assert_eq!(host.fabricd.requests(VM_BOOT_INTERACTIVE).len(), 1);
+}
+
+#[tokio::test]
+async fn a_command_with_collected_output_runs_through_vm_exec() {
+    let host = host_with_pod(Guest::Exec {
+        exit_code: 3,
+        stdout: b"out\xff".to_vec(),
+        stderr: b"err".to_vec(),
+    })
+    .await;
+    let mut request = spec(&["/bin/app", "--check"]);
+    request.trace = Some(W3cTraceContext {
+        trace_id: [0xab; 16],
+        span_id: [0x01; 8],
+        trace_flags: 1,
+        tracestate: Some("vendor=1".into()),
+        baggage: vec![("tenant".into(), "a, b=1".into())],
+    });
+    let handle = host.runtime.exec("pod-1", request).await.expect("exec");
+    let [sent] = host.fabricd.requests(VM_EXEC).try_into().expect("one exec");
+    let traceparent = format!("00-{}-{}-01", "ab".repeat(16), "01".repeat(8));
+    let pair = |k: &str, v: &str| Value::Array(vec![text(k), text(v)]);
+    assert_eq!(
+        sent.fields,
+        [
+            text(VM_ID),
+            texts(&["/bin/app", "--check"]),
+            text("/srv"),
+            Value::Array(vec![
+                pair("LANG", "C"),
+                pair("TRACEPARENT", &traceparent),
+                pair("TRACESTATE", "vendor=1"),
+                pair("BAGGAGE", "tenant=a%2C%20b=1"),
+            ]),
+            Value::Bytes(Vec::new()),
+        ]
+    );
+    let Some(ExecProcess::Finished(output)) = host.runtime.take_exec(handle.exec_id).await else {
+        panic!("a finished process");
+    };
+    assert_eq!(
+        output,
+        ExecOutput {
+            exit_code: 3,
+            stdout: b"out\xff".to_vec(),
+            stderr: b"err".to_vec()
+        }
+    );
+    assert!(
+        host.runtime.take_exec(handle.exec_id).await.is_none(),
+        "taken once"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_runs_through_vm_shell() {
+    let host = host_with_pod(Guest::Echo { exit_code: 7 }).await;
+    let mut request = spec(&["/bin/sh", "-i"]);
+    request.pty = true;
+    let tty = StdioMode::Tty {
+        rows: 50,
+        cols: 132,
+    };
+    (
+        request.state.stdin,
+        request.state.stdout,
+        request.state.stderr,
+    ) = (tty, tty, tty);
+    let handle = host.runtime.exec("pod-1", request).await.expect("exec");
+    let [sent] = host
+        .fabricd
+        .requests(VM_SHELL)
+        .try_into()
+        .expect("one shell");
+    assert_eq!(
+        sent.fields,
+        [
+            text(VM_ID),
+            // The shell request has no environment field, so `env` sets it.
+            texts(&["env", "--", "LANG=C", "/bin/sh", "-i"]),
+            text("/srv"),
+            Value::Bool(true),
+            Value::Int(50),
+            Value::Int(132),
+        ]
+    );
+
+    let Some(ExecProcess::Running(session)) = host.runtime.take_exec(handle.exec_id).await else {
+        panic!("a running process");
+    };
+    let (mut input, mut events) = session.split();
+    input.write(b"typed").await.expect("write");
+    assert_eq!(
+        events.next().await.expect("event"),
+        ExecEvent::Stdout(b"typed".to_vec())
+    );
+    input.resize(24, 80).await.expect("resize");
+    assert_eq!(
+        events.next().await.expect("event"),
+        ExecEvent::Stderr(b"24x80".to_vec())
+    );
+    input.close().await.expect("close");
+    assert_eq!(events.next().await.expect("event"), ExecEvent::Exit(7));
+}
+
+#[tokio::test]
+async fn piped_input_streams_without_a_terminal() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let mut request = spec(&["/bin/cat"]);
+    request.env.clear();
+    request.state.stdin = StdioMode::Pipe;
+    let handle = host.runtime.exec("pod-1", request).await.expect("exec");
+    let [sent] = host
+        .fabricd
+        .requests(VM_SHELL)
+        .try_into()
+        .expect("one shell");
+    assert_eq!(sent.field(1), &texts(&["/bin/cat"]));
+    assert_eq!(sent.field(3), &Value::Bool(false));
+    assert_eq!((sent.field(4), sent.field(5)), (&Value::Null, &Value::Null));
+
+    let Some(ExecProcess::Running(session)) = host.runtime.take_exec(handle.exec_id).await else {
+        panic!("a running process");
+    };
+    let (mut input, mut events) = session.split();
+    // More than one frame, so the split into frames is seen to keep every byte in order.
+    let sent: Vec<u8> = (0..300_000u32).map(|i| i.to_le_bytes()[0]).collect();
+    let writer = async {
+        input.write(&sent).await.expect("write");
+        input.close().await.expect("close");
+    };
+    let reader = async {
+        let mut got = Vec::new();
+        loop {
+            match events.next().await.expect("event") {
+                ExecEvent::Stdout(data) => got.extend(data),
+                ExecEvent::Stderr(data) => panic!("stderr {data:?}"),
+                ExecEvent::Exit(code) => return (got, code),
+            }
+        }
+    };
+    let ((), (got, code)) = tokio::join!(writer, reader);
+    assert_eq!(code, 0);
+    assert!(
+        got == sent,
+        "{} of {} bytes came back in order",
+        got.len(),
+        sent.len()
+    );
+}
+
+#[tokio::test]
+async fn a_guest_that_vanishes_has_no_exit_status() {
+    let host = host_with_pod(Guest::Vanish).await;
+    let mut request = spec(&["/bin/app"]);
+    request.state.stdin = StdioMode::Pipe;
+    let handle = host.runtime.exec("pod-1", request).await.expect("exec");
+    let Some(ExecProcess::Running(session)) = host.runtime.take_exec(handle.exec_id).await else {
+        panic!("a running process");
+    };
+    let (_input, mut events) = session.split();
+    let err = events.next().await.expect_err("the stream just ends");
+    assert!(matches!(err, FabricError::Transport(_)), "{err}");
+}
+
+#[tokio::test]
+async fn a_refusal_from_the_guest_reaches_the_caller() {
+    let host = host_with_pod(Guest::Refuse("agent is gone")).await;
+    let collected = host.runtime.exec("pod-1", spec(&["/bin/app"])).await;
+    assert!(collected
+        .expect_err("exec")
+        .to_string()
+        .contains("agent is gone"));
+    let mut request = spec(&["/bin/app"]);
+    request.state.stdin = StdioMode::Pipe;
+    let streamed = host.runtime.exec("pod-1", request).await;
+    assert!(streamed
+        .expect_err("shell")
+        .to_string()
+        .contains("agent is gone"));
+}
+
+#[tokio::test]
+async fn an_exec_needs_a_pod_and_a_command() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let err = host
+        .runtime
+        .exec("pod-2", spec(&["/bin/app"]))
+        .await
+        .expect_err("no such pod");
+    assert!(matches!(err, FabricError::NotFound(_)), "{err}");
+    let err = host
+        .runtime
+        .exec("pod-1", spec(&[]))
+        .await
+        .expect_err("no command");
+    assert!(matches!(err, FabricError::InvalidState(_)), "{err}");
+
+    let mut request = spec(&["A=B"]);
+    request.pty = true;
+    let err = host
+        .runtime
+        .exec("pod-1", request)
+        .await
+        .expect_err("env would take it as a variable");
+    assert!(matches!(err, FabricError::Unsupported(_)), "{err}");
+    assert!(host.fabricd.requests(VM_SHELL).is_empty());
+}
+
+/// The guest agent runs every process as root with the state its own init has, so a request for anything else must not look as if it had been honoured.
+#[tokio::test]
+async fn state_the_guest_cannot_reproduce_is_refused() {
+    type Change = fn(&mut ExecSpec);
+    let changes: [(&str, Change); 9] = [
+        ("uid", |s| s.uid = 1000),
+        ("gid", |s| s.gid = 1000),
+        ("umask", |s| s.state.umask = 0o077),
+        ("groups", |s| s.state.groups = vec![27]),
+        ("blocked signals", |s| {
+            s.state.signals = SignalState {
+                blocked: 1,
+                ignored: 0,
+            }
+        }),
+        ("ignored signals", |s| {
+            s.state.signals = SignalState {
+                blocked: 0,
+                ignored: 1,
+            }
+        }),
+        ("rlimits", |s| {
+            s.state.rlimits = vec![ResourceLimit {
+                resource: 7,
+                soft: 1024,
+                hard: 1024,
+            }];
+        }),
+        ("capabilities", |s| {
+            s.state.dropped_caps = DroppedCapabilities {
+                bounding: 1,
+                inheritable: 0,
+                ambient: 0,
+            };
+        }),
+        ("terminal without a pty", |s| {
+            s.state.stdin = StdioMode::Tty { rows: 1, cols: 1 }
+        }),
+    ];
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    for (what, change) in changes {
+        let mut request = spec(&["/bin/app"]);
+        change(&mut request);
+        let err = host.runtime.exec("pod-1", request).await.expect_err(what);
+        assert!(matches!(err, FabricError::Unsupported(_)), "{what}: {err}");
+    }
+    assert!(host.fabricd.requests(VM_EXEC).is_empty());
+    assert!(host.fabricd.requests(VM_SHELL).is_empty());
+}
+
+/// What a caller captured about its own terminal is not a request to change the guest.
+#[test]
+fn the_reference_state_is_plain() {
+    let SelfSyscallState {
+        umask,
+        groups,
+        rlimits,
+        foreground_pgid,
+        ..
+    } = captured_process_state();
+    assert_eq!(
+        (umask, groups.len(), rlimits.len(), foreground_pgid),
+        (0o022, 0, 0, None)
+    );
+}
+
+#[tokio::test]
+async fn results_go_with_their_pod() {
+    let host = host_with_pod(Guest::Exec {
+        exit_code: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
+    .await;
+    let first = host
+        .runtime
+        .exec("pod-1", spec(&["/bin/app"]))
+        .await
+        .expect("exec")
+        .exec_id;
+    let second = host
+        .runtime
+        .exec("pod-1", spec(&["/bin/app"]))
+        .await
+        .expect("exec")
+        .exec_id;
+    assert_ne!(first, second);
+    host.runtime.stop_container_vm("pod-1").await.expect("stop");
+    assert!(host.runtime.take_exec(first).await.is_none());
+    assert!(host.runtime.take_exec(second).await.is_none());
+}
+
+/// These need control requests `fabricd` does not offer, so they must say so instead of succeeding in memory.
+#[tokio::test]
+async fn what_fabricd_cannot_do_is_unsupported() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let rt = &host.runtime;
+    for (what, result) in [
+        (
+            "bind mount",
+            rt.attach_bind_mount("pod-1", "/a", "/b").await,
+        ),
+        (
+            "port",
+            rt.publish_port("pod-1", 80, LoopbackScope::Isolated).await,
+        ),
+        (
+            "secrets",
+            rt.update_pod_secrets("pod-1", [("k".into(), vec![1])].into())
+                .await,
+        ),
+    ] {
+        let err = result.expect_err(what);
+        assert!(matches!(err, FabricError::Unsupported(_)), "{what}: {err}");
+    }
+}

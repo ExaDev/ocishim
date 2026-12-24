@@ -12,6 +12,8 @@
 pub mod docker_sock;
 #[cfg(unix)]
 pub mod fabricd_runtime;
+#[cfg(unix)]
+pub mod guest_exec;
 pub mod initramfs;
 pub mod k8s_adapters;
 pub mod k8s_manifests;
@@ -42,6 +44,10 @@ pub use docker_sock::{
 #[cfg(unix)]
 pub use fabricd_runtime::{
     DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, LiveContainerRunner, RunCommandSpec,
+};
+#[cfg(unix)]
+pub use guest_exec::{
+    ExecEvent, ExecEvents, ExecInput, ExecOutput, ExecProcess, ExecSession, TerminalSize,
 };
 pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput};
 pub use k8s_adapters::{
