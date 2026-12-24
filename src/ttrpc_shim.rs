@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
-use crate::shim_v2::{ContainerdShimFabricV2, DockerRunRequest};
+use crate::shim_v2::{captured_process_state, ContainerdShimFabricV2, DockerRunRequest};
 
 pub const TTRPC_MSG_REQUEST: u8 = 0x01;
 pub const TTRPC_MSG_RESPONSE: u8 = 0x02;
@@ -229,6 +229,7 @@ async fn dispatch_ttrpc<C: ContainerRuntime>(
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: captured_process_state(),
             };
             match state.shim.exec_in_container(&req.container_id, spec).await {
                 Ok(_h) => {

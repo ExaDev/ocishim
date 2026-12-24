@@ -7,8 +7,8 @@ repository = "https://github.com/ExaDev/ocishim"
 description = "containerd-shim-fabric-v2 Plugin & Kubernetes Adapters for Fabric"
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "09185abf1b430d69374c8572f09c9f52d46148d0" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "09185abf1b430d69374c8572f09c9f52d46148d0" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1" }
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.5"

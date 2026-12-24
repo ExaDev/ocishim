@@ -57,8 +57,8 @@ pub use oci_registry::{
     OciRegistryClient, PulledOciArtifact, RealPulledOciImage, OCI_CAS_CHUNK_BYTES,
 };
 pub use shim_v2::{
-    BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest, ShimAdapterError,
-    ShimContainerRecord,
+    captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
+    ShimAdapterError, ShimContainerRecord,
 };
 pub use ttrpc_shim::{
     TtrpcTaskClient, TtrpcTaskRequest, TtrpcTaskResponse, TtrpcTaskServer, TTRPC_MSG_REQUEST,
