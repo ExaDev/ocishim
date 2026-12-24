@@ -290,6 +290,57 @@ async fn containerd_runs_containers_through_the_shim() {
     assert!(errors.contains("exit code 143"), "{errors}");
     containerd.ctr(&["containers", "delete", "user"]).await;
 
+    let boots = containerd.fabricd.requests(VM_BOOT_INTERACTIVE).len();
+    let shells = containerd.fabricd.requests(VM_SHELL).len();
+    for id in ["pod", "web", "db"] {
+        let annotation = "--annotation=io.kubernetes.cri.sandbox-id=pod";
+        containerd
+            .ctr(&["run", "-d", runtime, annotation, IMAGE, id, "serve", id])
+            .await;
+    }
+    assert_eq!(
+        containerd.fabricd.requests(VM_BOOT_INTERACTIVE).len(),
+        boots + 1
+    );
+    let commands: Vec<Value> = containerd.fabricd.requests(VM_SHELL)[shells..]
+        .iter()
+        .map(|shell| shell.field(1).clone())
+        .collect();
+    assert_eq!(
+        commands,
+        ["pod", "web", "db"].map(|id| common::texts(&["serve", id]))
+    );
+    containerd
+        .ctr(&["tasks", "kill", "-s", "SIGKILL", "web"])
+        .await;
+    soon(async {
+        while !containerd.ctr(&["tasks", "ls"]).await.contains("STOPPED") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(containerd.fabricd.is_running());
+    containerd.command(&["tasks", "delete", "web"]).await;
+    containerd
+        .ctr(&["tasks", "kill", "-s", "SIGKILL", "pod"])
+        .await;
+    soon(async {
+        while containerd.ctr(&["tasks", "ls"]).await.contains("RUNNING") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(!containerd.fabricd.is_running());
+    for id in ["db", "pod"] {
+        let deleted = containerd.command(&["tasks", "delete", id]).await;
+        let errors = String::from_utf8_lossy(&deleted.stderr);
+        assert!(errors.contains("exit code 137"), "{errors}");
+    }
+    containerd
+        .ctr(&["containers", "delete", "web", "db", "pod"])
+        .await;
+    assert_eq!(containerd.bundles(), Vec::<PathBuf>::new());
+
     // Refused by the shim, and reported by containerd with the shim's own words.
     let refused = containerd
         .command(&[

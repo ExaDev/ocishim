@@ -4,10 +4,8 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::task::{
-    connect, exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, PATIENCE,
+    connect, exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, ShimServer, PATIENCE,
 };
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value,
@@ -16,14 +14,8 @@ use common::{
 use containerd_shim_protos::api;
 use containerd_shim_protos::protobuf::{Message, MessageField};
 use containerd_shim_protos::shim_async::TaskClient;
-use ocishim::containerd::events::Publisher;
-use ocishim::containerd::log::Log;
-use ocishim::containerd::task::TaskService;
-use ocishim::containerd::ttrpc::serve;
-use ocishim::{FabricDaemonConfig, FabricDaemonRuntime};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixListener;
 use ttrpc::context::{with_duration, Context};
 use ttrpc::Code;
 
@@ -43,31 +35,19 @@ fn ctx() -> Context {
 
 async fn shim(guest: Guest) -> Shim {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("vmlinux"), b"kernel").expect("kernel");
-    std::fs::write(dir.path().join("init"), b"guest-init").expect("init");
-    let fabricd = FakeFabricd::start(dir.path(), guest);
     let bundle = Bundle::new(dir.path());
-    let events_socket = dir.path().join("events.sock");
-    let events = EventServer::start(&events_socket).await;
-
-    let runtime = FabricDaemonRuntime::new(FabricDaemonConfig {
-        kernel_path: Some(dir.path().join("vmlinux")),
-        guest_init_path: Some(dir.path().join("init")),
-        work_dir: bundle.path.clone(),
-        ..FabricDaemonConfig::host_default(fabricd.socket.clone())
-    });
-    let publisher = Publisher::new("test-ns".into(), Some(events_socket), Log::none());
-    let service = TaskService::new(runtime, publisher, Log::none());
-    let socket = dir.path().join("shim.sock");
-    let listener = UnixListener::bind(&socket).expect("bind shim");
-    let stopped = service.stopped();
-    let server = tokio::spawn(serve(listener, Arc::new(service), stopped, Log::none()));
-    let address = format!("unix://{}", socket.display());
+    let ShimServer {
+        fabricd,
+        events,
+        client,
+        address,
+        server,
+    } = ShimServer::start(dir.path(), &bundle.path, guest).await;
     Shim {
         fabricd,
         events,
         bundle,
-        client: connect(&address).await,
+        client,
         address,
         server,
         _dir: dir,

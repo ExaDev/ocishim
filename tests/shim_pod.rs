@@ -1,0 +1,359 @@
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+//! The containers of a pod, in one microVM, driven by containerd's own generated client with a stand-in for `fabricd` behind the shim.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::task::{exec_spec, soon, Bundle, ShimServer, PATIENCE};
+use common::{
+    text, texts, Guest, Request, Value, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_SIGNAL, VM_STOP,
+};
+use containerd_shim_protos::api;
+use containerd_shim_protos::protobuf::MessageField;
+use ttrpc::context::{with_duration, Context};
+use ttrpc::Code;
+
+fn ctx() -> Context {
+    with_duration(PATIENCE)
+}
+
+/// `print` writes its arguments and ends, `trap` survives signals, and anything else stays until it is ended.
+fn guests(args: &[String]) -> Guest {
+    match args.first().map(String::as_str) {
+        Some("print") => Guest::Print {
+            stdout: args[1..].join(" ").into_bytes(),
+            stderr: Vec::new(),
+            exit_code: 7,
+        },
+        Some("trap") => Guest::Trap,
+        _ => Guest::Stay,
+    }
+}
+
+struct Pod {
+    shim: ShimServer,
+    dir: tempfile::TempDir,
+}
+
+impl Pod {
+    /// A shim without any task.
+    async fn none() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().join("vms");
+        std::fs::create_dir(&work_dir).expect("work directory");
+        let shim = ShimServer::start(dir.path(), &work_dir, Guest::Choose(guests)).await;
+        Self { shim, dir }
+    }
+
+    /// A pod whose sandbox, called `pod`, runs.
+    async fn running() -> Self {
+        let mut pod = Self::none().await;
+        pod.run("pod", &["pause"]).await;
+        pod
+    }
+
+    fn bundle(&self, id: &str, args: &[&str]) -> Bundle {
+        let bundle = Bundle::named(self.dir.path(), id);
+        std::fs::write(bundle.path.join("rootfs/own"), id).expect("a file of its own");
+        bundle.join_pod("pod", args);
+        bundle
+    }
+
+    async fn try_create(&self, id: &str, args: &[&str]) -> ttrpc::Result<()> {
+        let request = api::CreateTaskRequest {
+            id: id.into(),
+            bundle: self.bundle(id, args).path.display().to_string(),
+            ..Default::default()
+        };
+        self.shim.client.create(ctx(), &request).await.map(drop)
+    }
+
+    async fn create(&mut self, id: &str, args: &[&str]) {
+        self.try_create(id, args).await.expect("create");
+        assert_eq!(self.event().await, format!("/tasks/create {id} "));
+    }
+
+    async fn try_start(&self, id: &str, exec_id: &str) -> ttrpc::Result<()> {
+        let request = api::StartRequest {
+            id: id.into(),
+            exec_id: exec_id.into(),
+            ..Default::default()
+        };
+        self.shim.client.start(ctx(), &request).await.map(drop)
+    }
+
+    async fn run(&mut self, id: &str, args: &[&str]) {
+        self.create(id, args).await;
+        self.try_start(id, "").await.expect("start");
+        assert_eq!(self.event().await, format!("/tasks/start {id}"));
+    }
+
+    async fn exec(&mut self, id: &str, exec_id: &str) {
+        let request = api::ExecProcessRequest {
+            id: id.into(),
+            exec_id: exec_id.into(),
+            spec: MessageField::some(exec_spec(&["serve"])),
+            ..Default::default()
+        };
+        self.shim.client.exec(ctx(), &request).await.expect("exec");
+        assert_eq!(
+            self.event().await,
+            format!("/tasks/exec-added {id} {exec_id}")
+        );
+        self.try_start(id, exec_id).await.expect("start the exec");
+        assert_eq!(
+            self.event().await,
+            format!("/tasks/exec-started {id} {exec_id}")
+        );
+    }
+
+    async fn event(&mut self) -> String {
+        self.shim.events.next().await
+    }
+
+    async fn kill(&self, id: &str, signal: u32) -> ttrpc::Result<()> {
+        let request = api::KillRequest {
+            id: id.into(),
+            signal,
+            ..Default::default()
+        };
+        self.shim.client.kill(ctx(), &request).await.map(drop)
+    }
+
+    async fn delete(&self, id: &str) -> u32 {
+        let request = api::DeleteRequest {
+            id: id.into(),
+            ..Default::default()
+        };
+        let deleted = self.shim.client.delete(ctx(), &request).await;
+        deleted.expect("delete").exit_status
+    }
+
+    async fn is_task_running(&self, id: &str) -> bool {
+        let request = api::StateRequest {
+            id: id.into(),
+            ..Default::default()
+        };
+        let state = self.shim.client.state(ctx(), &request).await;
+        state.expect("state").status.enum_value() == Ok(api::Status::RUNNING)
+    }
+
+    async fn shut_down(&self) {
+        let request = api::ShutdownRequest::new();
+        let done = self.shim.client.shutdown(ctx(), &request).await;
+        done.expect("shut down");
+    }
+
+    fn shells(&self) -> Vec<Request> {
+        self.shim.fabricd.requests(VM_SHELL)
+    }
+
+    /// The directory of the host that the microVM has as `/workspace`.
+    fn share(&self) -> PathBuf {
+        let [boot] = self
+            .shim
+            .fabricd
+            .requests(VM_BOOT_INTERACTIVE)
+            .try_into()
+            .expect("one microVM");
+        match boot.field(6) {
+            Value::Text(dir) => dir.into(),
+            other => panic!("the microVM shares {other:?}"),
+        }
+    }
+}
+
+/// A `VmSignal` that sends `SIGKILL` to the process group of what `shell` started, or to that alone.
+fn sigkill(shell: &Request, all: bool) -> Vec<Value> {
+    vec![
+        text(VM_ID),
+        shell.field(7).clone(),
+        Value::Int(9),
+        Value::Bool(all),
+    ]
+}
+
+#[tokio::test]
+async fn the_containers_of_a_pod_share_its_microvm() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve", "web"]).await;
+    pod.run("db", &["serve", "db"]).await;
+
+    // Fails unless exactly one microVM was booted.
+    let share = pod.share();
+    let shells = pod.shells();
+    let commands: Vec<Value> = shells.iter().map(|shell| shell.field(1).clone()).collect();
+    assert_eq!(
+        commands,
+        [
+            texts(&["pause"]),
+            texts(&["serve", "web"]),
+            texts(&["serve", "db"])
+        ]
+    );
+    for shell in &shells {
+        assert_eq!(shell.field(0), &text(VM_ID));
+    }
+    // Each container's files reach the running microVM, apart from those of the other.
+    for id in ["web", "db"] {
+        let root = share.join(id);
+        assert_eq!(std::fs::read_to_string(root.join("own")).expect("own"), id);
+        assert_eq!(
+            std::fs::read(root.join("bin/app")).expect("app"),
+            b"app-binary"
+        );
+    }
+    // What a container writes there does not reach the snapshot.
+    std::fs::write(share.join("web/own"), "changed").expect("write");
+    let snapshot = pod.dir.path().join("web/rootfs/own");
+    assert_eq!(std::fs::read_to_string(snapshot).expect("snapshot"), "web");
+}
+
+#[tokio::test]
+async fn a_killed_container_leaves_its_pod_running() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["trap"]).await;
+    pod.run("db", &["serve"]).await;
+    pod.exec("web", "side").await;
+    pod.kill("web", 9).await.expect("kill");
+    assert_eq!(pod.event().await, "/tasks/exit web side 137");
+    assert_eq!(pod.event().await, "/tasks/exit web web 137");
+
+    let [_, web, _, side] = pod.shells().try_into().expect("four processes");
+    let signals = pod.shim.fabricd.signals();
+    assert_eq!(signals.len(), 2);
+    for expected in [sigkill(&web, true), sigkill(&side, true)] {
+        assert!(signals.iter().any(|s| s.fields == expected), "{signals:?}");
+    }
+    assert!(pod.is_task_running("db").await);
+    assert!(pod.is_task_running("pod").await);
+
+    assert_eq!(pod.delete("web").await, 137);
+    assert_eq!(pod.event().await, "/tasks/delete web 137");
+    assert!(!pod.share().join("web").exists());
+    assert!(pod.share().join("db").exists());
+    assert!(pod.shim.fabricd.requests(VM_STOP).is_empty());
+    assert!(pod.shim.fabricd.is_running());
+}
+
+#[tokio::test]
+async fn a_container_that_ends_by_itself_leaves_its_pod_running() {
+    let mut pod = Pod::running().await;
+    pod.run("job", &["print", "done"]).await;
+    assert_eq!(pod.event().await, "/tasks/exit job job 7");
+    assert!(pod.is_task_running("pod").await);
+    assert!(pod.shim.fabricd.requests(VM_STOP).is_empty());
+    // Its name is free again, as when a container is restarted.
+    assert_eq!(pod.delete("job").await, 7);
+    assert_eq!(pod.event().await, "/tasks/delete job 7");
+    std::fs::remove_dir_all(pod.dir.path().join("job")).expect("remove the bundle");
+    std::fs::remove_dir_all(pod.dir.path().join("job-work")).expect("remove the bundle");
+    pod.run("job", &["serve"]).await;
+}
+
+#[tokio::test]
+async fn a_container_that_was_not_started_ends_without_the_guest() {
+    let mut pod = Pod::running().await;
+    pod.create("web", &["serve"]).await;
+    pod.kill("web", 15).await.expect("kill");
+    assert_eq!(pod.event().await, "/tasks/exit web web 143");
+    assert_eq!(pod.delete("web").await, 143);
+    assert_eq!(pod.event().await, "/tasks/delete web 143");
+    pod.create("db", &["serve"]).await;
+    assert_eq!(pod.delete("db").await, 137);
+    assert_eq!(pod.event().await, "/tasks/exit db db 137");
+    assert_eq!(pod.event().await, "/tasks/delete db 137");
+    assert_eq!(pod.shim.fabricd.signals(), []);
+    assert!(pod.shim.fabricd.is_running());
+}
+
+#[tokio::test]
+async fn stopping_the_sandbox_stops_every_container() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve"]).await;
+    pod.run("db", &["trap"]).await;
+    pod.create("late", &["serve"]).await;
+    pod.kill("pod", 9).await.expect("kill");
+
+    let mut ended = vec![pod.event().await, pod.event().await, pod.event().await];
+    ended.sort();
+    assert_eq!(
+        ended,
+        [
+            "/tasks/exit db db 137",
+            "/tasks/exit late late 137",
+            "/tasks/exit web web 137"
+        ]
+    );
+    assert_eq!(pod.event().await, "/tasks/exit pod pod 137");
+    let [_, web, db] = pod.shells().try_into().expect("three processes");
+    let signals = pod.shim.fabricd.signals();
+    assert_eq!(signals.len(), 2);
+    for expected in [sigkill(&web, true), sigkill(&db, true)] {
+        assert!(signals.iter().any(|s| s.fields == expected), "{signals:?}");
+    }
+    // The containers end first, so that what they wrote is not lost with the microVM.
+    let mut operations = pod.shim.fabricd.operations();
+    operations.retain(|op| [VM_SIGNAL, VM_STOP].contains(op));
+    assert_eq!(operations.last(), Some(&VM_STOP));
+    assert_eq!(pod.shim.fabricd.requests(VM_STOP).len(), 1);
+
+    let refused = [
+        pod.try_start("late", "").await,
+        pod.try_create("next", &["serve"]).await,
+    ];
+    for result in refused {
+        match result {
+            Err(ttrpc::Error::RpcStatus(status)) => {
+                assert_eq!(status.code(), Code::FAILED_PRECONDITION);
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    for id in ["pod", "web", "db", "late"] {
+        assert_eq!(pod.delete(id).await, 137);
+        assert_eq!(pod.event().await, format!("/tasks/delete {id} 137"));
+    }
+    pod.shut_down().await;
+    soon(pod.shim.server).await.expect("the server returns");
+    pod.shim.events.expect_no_more().await;
+}
+
+#[tokio::test]
+async fn a_sandbox_that_ends_by_itself_takes_its_containers_with_it() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["trap"]).await;
+    pod.kill("pod", 15).await.expect("kill");
+    assert_eq!(pod.event().await, "/tasks/exit web web 137");
+    assert_eq!(pod.event().await, "/tasks/exit pod pod 143");
+    assert!(!pod.shim.fabricd.is_running());
+}
+
+#[tokio::test]
+async fn a_sandbox_whose_microvm_does_not_stop_is_stopped_again() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve"]).await;
+    pod.shim.fabricd.refuse_stop(true);
+    pod.kill("pod", 9).await.expect_err("the microVM runs");
+    assert_eq!(pod.event().await, "/tasks/exit web web 137");
+    assert!(pod.is_task_running("pod").await);
+    pod.shim.fabricd.refuse_stop(false);
+    pod.kill("pod", 9).await.expect("kill");
+    assert_eq!(pod.event().await, "/tasks/exit pod pod 137");
+}
+
+#[tokio::test]
+async fn a_container_needs_its_sandbox() {
+    let pod = Pod::none().await;
+    match pod.try_create("web", &["serve"]).await {
+        Err(ttrpc::Error::RpcStatus(status)) => {
+            assert_eq!(status.code(), Code::FAILED_PRECONDITION);
+            assert!(status.message().contains("pod"), "{status:?}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+    assert!(pod.shim.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
+}
