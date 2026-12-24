@@ -1,6 +1,7 @@
 //! The directory of the host that the microVM of a pod has as `/workspace`. The files of the pod's containers go through it, since they are created while the microVM runs.
 
 use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use super::proto::Status;
@@ -14,8 +15,8 @@ const GUEST_DIR: &str = "/workspace";
 #[derive(Debug)]
 pub struct Share {
     dir: PathBuf,
-    /// Where containerd keeps what belongs to the sandbox on disk. The bundle itself is usually in memory.
-    work: PathBuf,
+    /// The directory around it, which only this user may enter: containers can leave set-user-ID programs in theirs, and those must not be within reach of the host's other users.
+    private: PathBuf,
 }
 
 /// Where the files of `container` are in the guest.
@@ -26,10 +27,15 @@ pub fn guest_root(container: &str) -> String {
 impl Share {
     /// Make the directory for the pod whose sandbox has the bundle `sandbox`. containerd removes it together with the bundle.
     pub fn new(sandbox: &Path) -> Result<Self, Status> {
-        let work = sandbox.join("work");
-        let dir = work.join("pod");
+        // Where containerd keeps what belongs to the sandbox on disk. The bundle itself is usually in memory.
+        let private = sandbox.join("work/fabric");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .map_err(|e| failed("create", &private, &e))?;
+        let dir = private.join("pod");
         std::fs::create_dir(&dir).map_err(|e| failed("create", &dir, &e))?;
-        Ok(Self { dir, work })
+        Ok(Self { dir, private })
     }
 
     pub fn dir(&self) -> &Path {
@@ -39,7 +45,7 @@ impl Share {
     /// Give the microVM a copy of a container's files, which the container may change without reaching its snapshot.
     pub fn add(&self, container: &str, rootfs: &Rootfs) -> Result<(), Status> {
         // Written out of the guest's reach, since it could put a symbolic link where a file is about to be written.
-        let staging = self.work.join(format!("new-{container}"));
+        let staging = self.private.join(format!("new-{container}"));
         let target = self.dir.join(container);
         let added = rootfs
             .write_to(&staging)

@@ -251,6 +251,17 @@ async fn a_container_of_a_pod_runs_in_its_own_image() {
     assert_eq!(pod.event().await, "/tasks/exit job job 0");
 }
 
+/// A container can leave a set-user-ID program of root in its files.
+#[tokio::test]
+async fn other_users_of_the_host_cannot_reach_the_files_of_a_pod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pod = Pod::running().await;
+    let share = pod.share();
+    let around = std::fs::metadata(share.parent().expect("parent")).expect("metadata");
+    assert_eq!(around.permissions().mode() & 0o077, 0);
+}
+
 #[tokio::test]
 async fn each_container_of_a_pod_has_its_own_process_state() {
     let pod = Pod::running().await;
