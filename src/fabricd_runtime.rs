@@ -517,14 +517,17 @@ impl FabricDaemonRuntime {
     }
 
     /// Boot a pod on a root filesystem that is already unpacked, instead of on an image this runtime pulled.
+    ///
+    /// The guest has the directory `shared` of the host as `/workspace`.
     pub async fn create_pod_from_rootfs(
         &self,
         pod_id: &str,
         rootfs: Rootfs,
+        shared: Option<&Path>,
     ) -> FabricResult<RuntimeHandle> {
         let (kernel, guest_init_bin) = self.boot_files()?;
         let initrd = rootfs.into_initramfs(&guest_init_bin, None)?;
-        self.boot_pod(pod_id, kernel, &initrd).await
+        self.boot_pod(pod_id, kernel, &initrd, shared).await
     }
 
     /// Stop the microVM of a container or pod and drop what was started in it. Does nothing when there is none, and leaves it to be stopped again when `fabricd` could not.
@@ -744,7 +747,13 @@ impl FabricDaemonRuntime {
     }
 
     /// Boot an interactive microVM on `initrd` and keep that file for as long as the microVM lives.
-    async fn boot_vm(&self, pod_id: &str, kernel: &Path, initrd: &[u8]) -> FabricResult<LiveVm> {
+    async fn boot_vm(
+        &self,
+        pod_id: &str,
+        kernel: &Path,
+        initrd: &[u8],
+        shared: Option<&Path>,
+    ) -> FabricResult<LiveVm> {
         self.require_process_state().await?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
         let booted = self
@@ -756,7 +765,7 @@ impl FabricDaemonRuntime {
                 vcpus: self.cfg.vcpus,
                 memory_bytes: self.cfg.memory_bytes + unpacking_bytes(initrd),
                 runtime_id: Some(self.cfg.runtime_id.clone()),
-                workspace_dir: None,
+                workspace_dir: shared.map(|dir| dir.display().to_string()),
                 enable_rosetta: false,
             })
             .await
@@ -787,6 +796,7 @@ impl FabricDaemonRuntime {
         pod_id: &str,
         kernel: &Path,
         initrd: &[u8],
+        shared: Option<&Path>,
     ) -> FabricResult<RuntimeHandle> {
         let entity_id = derive_entity_id(&self.cfg.local_host.0, pod_id.as_bytes())?;
         let runtime_id = RuntimeId::new(&self.cfg.runtime_id)?;
@@ -798,7 +808,7 @@ impl FabricDaemonRuntime {
                 )));
             }
         }
-        let booted = self.boot_vm(pod_id, kernel, initrd).await;
+        let booted = self.boot_vm(pod_id, kernel, initrd, shared).await;
         {
             let mut live = self.live.lock().await;
             live.booting.remove(pod_id);
@@ -908,7 +918,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
                 ))
             })?;
         let initrd = build_oci_initramfs(&layers, &guest_init_bin, None)?;
-        self.boot_pod(pod_id, kernel, &initrd).await
+        self.boot_pod(pod_id, kernel, &initrd, None).await
     }
 
     /// Start a process in a running pod.

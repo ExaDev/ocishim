@@ -2,6 +2,7 @@
 //!
 //! Field names are those of the OCI Runtime Specification v1.2 (<https://github.com/opencontainers/runtime-spec/blob/v1.2.0/config.md>).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
@@ -21,6 +22,8 @@ struct Config {
     hooks: Option<Map<String, Value>>,
     hostname: Option<String>,
     linux: Option<Linux>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +115,9 @@ struct User {
     rest: Map<String, Value>,
 }
 
+/// The annotation in which containerd's CRI plugin names the sandbox of a container's pod, on the sandbox too.
+const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
+
 /// The pseudo-filesystems the guest mounts for itself.
 const GUEST_FILESYSTEMS: [&str; 6] = ["proc", "sysfs", "tmpfs", "devpts", "mqueue", "cgroup"];
 
@@ -191,9 +197,21 @@ pub struct Command {
     pub terminal: Option<TerminalSize>,
 }
 
+/// Which microVM a container runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// One that no other container has.
+    Alone,
+    /// The one of its pod, which it starts.
+    Sandbox,
+    /// The one of its pod, which this sandbox has started.
+    Pod { sandbox: String },
+}
+
 /// A container's configuration, checked.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Container {
+    pub place: Place,
     pub command: Command,
     /// Where the container's root filesystem is, or is to be mounted.
     pub root: PathBuf,
@@ -201,23 +219,40 @@ pub struct Container {
     pub not_applied: Vec<String>,
 }
 
-/// Read and check the `config.json` in `bundle`.
+/// Read and check the `config.json` in `bundle`, which is that of the container `id`.
 ///
-/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or a namespace to join.
-pub fn load_container(bundle: &Path) -> Result<Container, Status> {
+/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or, outside a pod, a namespace to join.
+pub fn load_container(bundle: &Path, id: &str) -> Result<Container, Status> {
+    container(bundle, id, load(bundle)?)
+}
+
+/// The sandbox of the pod that the container in `bundle` belongs to, if it belongs to one. A sandbox is its own.
+pub fn sandbox_of(bundle: &Path) -> Result<Option<String>, Status> {
+    Ok(load(bundle)?.annotations.remove(SANDBOX_ID))
+}
+
+fn load(bundle: &Path) -> Result<Config, Status> {
     let path = bundle.join("config.json");
     let bytes = std::fs::read(&path)
         .map_err(|e| Status::new(Code::Unknown, format!("read '{}': {e}", path.display())))?;
-    container(bundle, &bytes)
+    parse(&bytes)
 }
 
-fn container(bundle: &Path, config: &[u8]) -> Result<Container, Status> {
-    let config: Config = serde_json::from_slice(config).map_err(|e| {
+fn parse(config: &[u8]) -> Result<Config, Status> {
+    serde_json::from_slice(config).map_err(|e| {
         Status::new(
             Code::InvalidArgument,
             format!("the container's config.json: {e}"),
         )
-    })?;
+    })
+}
+
+fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, Status> {
+    let place = match config.annotations.remove(SANDBOX_ID) {
+        None => Place::Alone,
+        Some(sandbox) if sandbox == id => Place::Sandbox,
+        Some(sandbox) => Place::Pod { sandbox },
+    };
     let missing = |what: &str| {
         Status::new(
             Code::InvalidArgument,
@@ -258,14 +293,25 @@ fn container(bundle: &Path, config: &[u8]) -> Result<Container, Status> {
         not_applied.push("hostname".into());
     }
     if let Some(linux) = config.linux {
-        if let Some(namespace) = linux.namespaces.iter().find(|ns| !ns.path.is_empty()) {
-            return Err(Status::new(
-                Code::Unimplemented,
-                format!(
-                    "joining the {} namespace '{}': the container runs in its own kernel",
-                    namespace.r#type, namespace.path
-                ),
-            ));
+        for Namespace { r#type, path } in &linux.namespaces {
+            let applies = match &place {
+                Place::Alone if path.is_empty() => true,
+                Place::Alone => {
+                    return Err(Status::new(
+                        Code::Unimplemented,
+                        format!(
+                            "joining the {type} namespace '{path}': the container runs in its own kernel"
+                        ),
+                    ))
+                }
+                // One that is there already is the pod's network namespace on the host.
+                Place::Sandbox => path.is_empty(),
+                // It has the namespaces of the sandbox, so none that is new, except that its files are its own.
+                Place::Pod { .. } => !path.is_empty() || r#type == "mount",
+            };
+            if !applies {
+                not_applied.push(format!("linux.namespaces.{type}"));
+            }
         }
         if !linux.devices.is_empty() {
             return Err(Status::new(
@@ -278,6 +324,7 @@ fn container(bundle: &Path, config: &[u8]) -> Result<Container, Status> {
         not_applied.extend(settings("linux", &linux.rest, &ignored));
     }
     Ok(Container {
+        place,
         command,
         root: bundle.join(root.path),
         not_applied,
@@ -467,12 +514,14 @@ mod tests {
             }
         });
         change(&mut config);
-        container(Path::new("/bundle"), config.to_string().as_bytes())
+        let config = parse(config.to_string().as_bytes())?;
+        container(Path::new("/bundle"), "box", config)
     }
 
     #[test]
     fn a_plain_container_is_read_and_what_does_not_apply_is_named() {
         let container = check(|_| {}).unwrap();
+        assert_eq!(container.place, Place::Alone);
         assert_eq!(container.root, Path::new("/bundle/rootfs"));
         assert_eq!(
             container.command,
@@ -571,6 +620,38 @@ mod tests {
                 "{name}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_namespaces_of_a_pod_are_those_of_its_sandbox() {
+        let place = |sandbox: &str, namespaces: Value| {
+            let container = check(|c| {
+                c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": sandbox});
+                c["linux"] = json!({"namespaces": namespaces});
+                c["process"]["noNewPrivileges"] = json!(false);
+            })
+            .unwrap();
+            (container.place, container.not_applied)
+        };
+        let network = json!({"type": "network", "path": "/run/netns/a"});
+        assert_eq!(
+            place("box", json!([{"type": "pid"}, network])),
+            (Place::Sandbox, vec!["linux.namespaces.network".into()])
+        );
+        assert_eq!(
+            place("pod", json!([{"type": "pid"}, {"type": "mount"}, network])),
+            (
+                Place::Pod {
+                    sandbox: "pod".into()
+                },
+                vec!["linux.namespaces.pid".into()]
+            )
+        );
+        let mounted = check(|c| {
+            c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
+            c["mounts"] = json!([{"destination": "/data", "type": "bind", "options": ["rbind"]}]);
+        });
+        assert!(matches!(mounted, Err(Status { code: 12, .. })));
     }
 
     /// The last of each kind, whose numbers are `RLIMIT_RTTIME` and `CAP_CHECKPOINT_RESTORE` in Linux.

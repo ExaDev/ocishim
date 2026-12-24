@@ -1,9 +1,10 @@
 //! The `containerd.task.v2.Task` and `containerd.task.v3.Task` services, which have the same methods and messages.
 //!
-//! A task is one microVM. Its first process and every exec are streams of the guest agent, and the microVM stops when the first process ends. Processes have no pid on the host, so the shim's own stands for all of them.
+//! A task is one microVM, or one container of a pod in the microVM of the pod's sandbox. Its first process and every exec are streams of the guest agent. The microVM stops when the first process of its task or sandbox ends. Processes have no pid on the host, so the shim's own stands for all of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -21,11 +22,13 @@ use super::proto::{
     TaskExecAdded, TaskExecStarted, TaskExit, TaskIo, TaskStart, TaskStatus, WaitResponse,
 };
 use super::rootfs;
-use super::spec::{self, Command};
+use super::share::Share;
+use super::spec::{self, Command, Place};
 use super::stdio::{Input, Output, StdioPaths};
 use super::ttrpc::{Code, Service};
 use crate::fabricd_runtime::FabricDaemonRuntime;
 use crate::guest_exec::{ExecEvent, ExecEvents, ExecInput};
+use crate::initramfs::Rootfs;
 
 /// The service names this shim answers to. containerd uses the one of the version the shim reported when it was started.
 pub const SERVICES: [&str; 2] = ["containerd.task.v3.Task", "containerd.task.v2.Task"];
@@ -96,17 +99,50 @@ impl Process {
     fn state(&self) -> State {
         *self.state.borrow()
     }
+
+    /// What the guest knows the process by, if it has started. Waits for a start that is under way.
+    async fn started(&self) -> Option<[u8; 16]> {
+        let _starting = self.starting.lock().await;
+        self.guest_id.get().copied()
+    }
+
+    /// Wait until the end of the process is recorded.
+    async fn stopped(&self) {
+        let mut state = self.state.subscribe();
+        // Fails only if the sender is gone, which `self` holds.
+        let _ = state
+            .wait_for(|state| matches!(state, State::Stopped { .. }))
+            .await;
+    }
+}
+
+/// The microVM of a task, which the containers of a pod share.
+struct MicroVm {
+    /// The task that started it, and stops it.
+    owner: String,
+    /// How the files of a pod's containers get into it, when the owner is a sandbox.
+    share: Option<Share>,
+    /// Whether the owner is ending, so that nothing more may join.
+    closing: AtomicBool,
+    /// Whether it has stopped, and with it every process.
+    gone: watch::Sender<bool>,
 }
 
 struct Task {
     bundle: PathBuf,
     init: Arc<Process>,
     execs: Mutex<BTreeMap<String, Arc<Process>>>,
-    /// Whether the microVM has stopped, and with it every process.
-    gone: watch::Sender<bool>,
+    /// Whether the container is ending, so that no more execs may start.
+    ending: AtomicBool,
+    vm: Arc<MicroVm>,
 }
 
 impl Task {
+    /// Whether this is a container in the microVM of its sandbox.
+    fn is_guest(&self) -> bool {
+        self.vm.owner != self.init.container_id
+    }
+
     async fn running_execs(&self) -> Vec<Arc<Process>> {
         let execs = self.execs.lock().await;
         execs
@@ -201,6 +237,26 @@ fn not_found(what: impl std::fmt::Display) -> Status {
     Status::new(Code::NotFound, format!("{what} not found"))
 }
 
+fn already_finished() -> Status {
+    Status::new(Code::NotFound, "the process has already finished")
+}
+
+fn no_sandbox(id: &str) -> Status {
+    Status::new(
+        Code::FailedPrecondition,
+        format!("the sandbox '{id}' is not running"),
+    )
+}
+
+/// Run `work`, which waits for the disk, without holding up the other calls.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Status::new(Code::Unknown, format!("prepare the container: {e}")))?
+}
+
 fn exit_of(state: State) -> (u32, Option<prost_types::Timestamp>) {
     match state {
         State::Stopped { code, at } => (code, Some(at.into())),
@@ -257,11 +313,16 @@ impl Shared {
                 ));
             }
         }
-        let created = self.boot(&request).await;
+        let created = self.place(&request).await;
         {
             let mut tasks = self.tasks.lock().await;
             tasks.creating.remove(&request.id);
-            tasks.tasks.insert(request.id.clone(), Arc::new(created?));
+            let task = created?;
+            // The sandbox ends the containers it finds here, and its files go with its bundle.
+            if task.vm.closing.load(Ordering::SeqCst) {
+                return Err(no_sandbox(&task.vm.owner));
+            }
+            tasks.tasks.insert(request.id.clone(), Arc::new(task));
         }
         self.events.publish(&TaskCreate {
             container_id: request.id,
@@ -279,30 +340,36 @@ impl Shared {
         Ok(CreateTaskResponse { pid: pid() })
     }
 
-    async fn boot(&self, request: &CreateTaskRequest) -> Result<Task, Status> {
+    /// Put a container's files where it runs: in a microVM of its own, or in that of its sandbox.
+    async fn place(&self, request: &CreateTaskRequest) -> Result<Task, Status> {
         let bundle = PathBuf::from(&request.bundle);
-        let mounts = request.rootfs.clone();
-        let (container, tree) = {
-            let bundle = bundle.clone();
-            tokio::task::spawn_blocking(move || {
-                let container = spec::load_container(&bundle)?;
-                let tree = rootfs::read(&container.root, &mounts)?;
-                Ok::<_, Status>((container, tree))
-            })
-            .await
-            .map_err(|e| Status::new(Code::Unknown, format!("read the container: {e}")))??
-        };
+        let container = spec::load_container(&bundle, &request.id)?;
         self.log_not_applied(&format!("container {}", request.id), &container.not_applied);
-        self.runtime
-            .create_pod_from_rootfs(&request.id, tree)
+        let vm = match &container.place {
+            Place::Pod { sandbox } => self.vm_of_sandbox(sandbox).await?,
+            Place::Alone | Place::Sandbox => Arc::new(MicroVm {
+                owner: request.id.clone(),
+                share: matches!(container.place, Place::Sandbox)
+                    .then(|| Share::new(&bundle))
+                    .transpose()?,
+                closing: AtomicBool::new(false),
+                gone: watch::Sender::new(false),
+            }),
+        };
+        let tree = {
+            let (root, mounts) = (container.root, request.rootfs.clone());
+            blocking(move || rootfs::read(&root, &mounts)).await?
+        };
+        if let Place::Pod { sandbox } = &container.place {
+            let (vm, sandbox, id) = (Arc::clone(&vm), sandbox.clone(), request.id.clone());
+            blocking(move || {
+                let share = vm.share.as_ref().ok_or_else(|| no_sandbox(&sandbox))?;
+                share.add(&id, &tree)
+            })
             .await?;
-        let vm_id = self.runtime.vm_of(&request.id).await?;
-        if let Err(e) = std::fs::write(bundle.join(VM_ID_FILE), vm_id) {
-            self.runtime.stop_container_vm(&request.id).await?;
-            return Err(Status::new(
-                Code::Unknown,
-                format!("write '{VM_ID_FILE}' in the bundle: {e}"),
-            ));
+        } else {
+            let shared = vm.share.as_ref().map(Share::dir);
+            self.boot(&request.id, &bundle, tree, shared).await?;
         }
         Ok(Task {
             bundle,
@@ -318,8 +385,41 @@ impl Shared {
                 },
             )),
             execs: Mutex::default(),
-            gone: watch::Sender::new(false),
+            ending: AtomicBool::new(false),
+            vm,
         })
+    }
+
+    async fn vm_of_sandbox(&self, sandbox: &str) -> Result<Arc<MicroVm>, Status> {
+        let tasks = self.tasks.lock().await;
+        tasks
+            .tasks
+            .get(sandbox)
+            .filter(|task| task.init.state() == State::Running)
+            .filter(|task| !task.is_guest() && task.vm.share.is_some())
+            .map(|task| Arc::clone(&task.vm))
+            .ok_or_else(|| no_sandbox(sandbox))
+    }
+
+    async fn boot(
+        &self,
+        id: &str,
+        bundle: &Path,
+        tree: Rootfs,
+        shared: Option<&Path>,
+    ) -> Result<(), Status> {
+        self.runtime
+            .create_pod_from_rootfs(id, tree, shared)
+            .await?;
+        let vm_id = self.runtime.vm_of(id).await?;
+        if let Err(e) = std::fs::write(bundle.join(VM_ID_FILE), vm_id) {
+            self.runtime.stop_container_vm(id).await?;
+            return Err(Status::new(
+                Code::Unknown,
+                format!("write '{VM_ID_FILE}' in the bundle: {e}"),
+            ));
+        }
+        Ok(())
     }
 
     async fn exec(&self, request: ExecProcessRequest) -> Result<Empty, Status> {
@@ -373,7 +473,8 @@ impl Shared {
                 "the process has already been started",
             ));
         }
-        if !request.exec_id.is_empty() && task.init.state() != State::Running {
+        let runs = task.init.state() == State::Running && !task.ending.load(Ordering::SeqCst);
+        if !request.exec_id.is_empty() && !runs {
             return Err(Status::new(
                 Code::FailedPrecondition,
                 format!("task {} is not running", request.id),
@@ -390,7 +491,7 @@ impl Shared {
         let stderr = Output::open(&process.stdio.stderr).await?;
         let (guest_id, session) = self
             .runtime
-            .open_shell(&request.id, guest, terminal)
+            .open_shell(&task.vm.owner, guest, terminal)
             .await?;
         process.guest_id.get_or_init(|| guest_id);
         let (mut input, output) = session.split();
@@ -492,7 +593,7 @@ impl Shared {
             }
         };
         tokio::pin!(exit);
-        let mut gone = task.gone.subscribe();
+        let mut gone = task.vm.gone.subscribe();
         let mut killed = process.killed.subscribe();
         let gone = async {
             tokio::select! {
@@ -561,10 +662,7 @@ impl Shared {
         for exec in &execs {
             exec.ended_as.send_replace(Some(SIGNAL_EXIT + SIGKILL));
         }
-        let stopped = self
-            .runtime
-            .stop_container_vm(&task.init.container_id)
-            .await;
+        let stopped = self.runtime.stop_container_vm(&task.vm.owner).await;
         if stopped.is_err() {
             for exec in &execs {
                 exec.ended_as.send_replace(None);
@@ -573,17 +671,90 @@ impl Shared {
         stopped
     }
 
-    /// Stop the microVM after the container's own process has ended, and record the end of all its processes.
+    /// Record the end of a container and all its processes, once its first process has ended. The microVM stops with the task that owns it.
     async fn end_task(&self, task: &Task, code: u32) {
-        // Delete tries again, and tells containerd if that fails too.
-        if let Err(e) = self.stop_vm(task).await {
-            self.log.error(&format!("stop the microVM: {e}"));
-        }
-        task.gone.send_replace(true);
-        for exec in task.running_execs().await {
-            self.finish(&exec, SIGNAL_EXIT + SIGKILL).await;
+        if task.is_guest() {
+            self.end_execs(task).await;
+        } else {
+            self.end_pod(task).await;
+            // Delete tries again, and tells containerd if that fails too.
+            if let Err(e) = self.stop_vm(task).await {
+                self.log.error(&format!("stop the microVM: {e}"));
+            }
+            task.vm.gone.send_replace(true);
+            for exec in task.running_execs().await {
+                self.finish(&exec, SIGNAL_EXIT + SIGKILL).await;
+            }
         }
         self.finish(&task.init, code).await;
+    }
+
+    /// Kill the execs of a container whose microVM goes on without it, and wait for their ends.
+    async fn end_execs(&self, task: &Task) {
+        task.ending.store(true, Ordering::SeqCst);
+        let execs: Vec<_> = task.execs.lock().await.values().cloned().collect();
+        let mut killed = Vec::new();
+        for exec in execs {
+            // One that has not started by now never does.
+            if let Some(guest_id) = exec.started().await {
+                self.kill_in(&task.vm, &exec, guest_id).await;
+                killed.push(exec);
+            }
+        }
+        for exec in killed {
+            exec.stopped().await;
+        }
+    }
+
+    /// Kill the containers in the microVM of the sandbox `task`, and wait for their ends. What they wrote before that would be lost if the microVM stopped first.
+    async fn end_pod(&self, task: &Task) {
+        let guests: Vec<_> = {
+            let tasks = self.tasks.lock().await;
+            task.vm.closing.store(true, Ordering::SeqCst);
+            tasks
+                .tasks
+                .values()
+                .filter(|other| other.is_guest() && Arc::ptr_eq(&other.vm, &task.vm))
+                .cloned()
+                .collect()
+        };
+        for guest in &guests {
+            if !self.end_unstarted(guest, SIGNAL_EXIT + SIGKILL).await {
+                if let Some(guest_id) = guest.init.started().await {
+                    self.kill_in(&guest.vm, &guest.init, guest_id).await;
+                }
+            }
+        }
+        for guest in &guests {
+            guest.init.stopped().await;
+        }
+    }
+
+    /// Record the end of a pod's container if it has not started, and say whether that was so. Nothing of it runs in the guest.
+    async fn end_unstarted(&self, task: &Task, code: u32) -> bool {
+        let _starting = task.init.starting.lock().await;
+        let unstarted = task.init.state() == State::Created;
+        if unstarted {
+            self.finish(&task.init, code).await;
+        }
+        unstarted
+    }
+
+    /// Kill the process group of a process that has started. Its end is recorded even if the guest does not answer, because its container or pod has ended.
+    async fn kill_in(&self, vm: &MicroVm, process: &Process, guest_id: [u8; 16]) {
+        if matches!(process.state(), State::Stopped { .. }) {
+            return;
+        }
+        if let Err(e) = self.signal(vm, process, guest_id, SIGKILL, true).await {
+            if !matches!(process.state(), State::Stopped { .. }) {
+                self.log.error(&format!(
+                    "kill process '{}' of {}: {}",
+                    process.exec_id, process.container_id, e.message
+                ));
+            }
+            process.ended_as.send_replace(Some(SIGNAL_EXIT + SIGKILL));
+            process.killed.send_replace(true);
+        }
     }
 
     async fn state(&self, request: ProcessRequest) -> Result<StateResponse, Status> {
@@ -624,14 +795,11 @@ impl Shared {
         })
     }
 
-    /// Send a signal to a process. A container that is not running yet, or is to be killed, ends with its microVM instead, which needs nothing from the guest.
+    /// Send a signal to a process. A container that is not running yet, or is to be killed, ends with its microVM instead, which needs nothing from the guest. One in the microVM of its sandbox leaves that running.
     async fn kill(&self, request: KillRequest) -> Result<Empty, Status> {
         let (task, process) = self.process(&request.id, &request.exec_id).await?;
         if matches!(process.state(), State::Stopped { .. }) {
-            return Err(Status::new(
-                Code::NotFound,
-                "the process has already finished",
-            ));
+            return Err(already_finished());
         }
         if !SIGNALS.contains(&request.signal) {
             return Err(Status::new(
@@ -640,13 +808,14 @@ impl Shared {
             ));
         }
         let is_container = request.exec_id.is_empty();
-        if !is_container || request.signal != SIGKILL {
-            let started = {
-                let _starting = process.starting.lock().await;
-                process.guest_id.get().copied()
-            };
-            if let Some(guest_id) = started {
-                return self.signal(&process, guest_id, &request).await;
+        let stops_vm = is_container && !task.is_guest();
+        if !stops_vm || request.signal != SIGKILL {
+            if let Some(guest_id) = process.started().await {
+                // The end of a container is the end of everything it started.
+                let all = request.all || (is_container && request.signal == SIGKILL);
+                self.signal(&task.vm, &process, guest_id, request.signal, all)
+                    .await?;
+                return Ok(Empty {});
             }
             if !is_container || !ENDING_SIGNALS.contains(&request.signal) {
                 return Err(Status::new(
@@ -655,22 +824,33 @@ impl Shared {
                 ));
             }
         }
-        self.end_container(&task, SIGNAL_EXIT + request.signal)
-            .await
+        let code = SIGNAL_EXIT + request.signal;
+        if stops_vm {
+            return self.end_container(&task, code).await;
+        }
+        if self.end_unstarted(&task, code).await {
+            Ok(Empty {})
+        } else {
+            Err(Status::new(
+                Code::FailedPrecondition,
+                "the process has just been started",
+            ))
+        }
     }
 
     /// Have the guest signal a process that has started. The guest refuses it while it is still setting the process up, so it is asked again until the process is seen to end.
     async fn signal(
         &self,
+        vm: &MicroVm,
         process: &Process,
         guest_id: [u8; 16],
-        request: &KillRequest,
-    ) -> Result<Empty, Status> {
-        let mut state = process.state.subscribe();
+        signal: u32,
+        all: bool,
+    ) -> Result<(), Status> {
         let give_up = tokio::time::Instant::now() + SIGNAL_TIMEOUT;
         while let Err(refused) = self
             .runtime
-            .signal_exec(&request.id, guest_id, request.signal, request.all)
+            .signal_exec(&vm.owner, guest_id, signal, all)
             .await
         {
             if !matches!(refused, FabricError::InvalidState(_))
@@ -678,30 +858,25 @@ impl Shared {
             {
                 return Err(refused.into());
             }
-            let ended = async {
-                state
-                    .wait_for(|state| matches!(state, State::Stopped { .. }))
-                    .await
-                    .map(drop)
-            };
-            if tokio::time::timeout(SIGNAL_INTERVAL, ended).await.is_ok() {
-                return Err(Status::new(
-                    Code::NotFound,
-                    "the process has already finished",
-                ));
+            if tokio::time::timeout(SIGNAL_INTERVAL, process.stopped())
+                .await
+                .is_ok()
+            {
+                return Err(already_finished());
             }
         }
-        if request.signal == SIGKILL {
+        if signal == SIGKILL {
             // Nothing survives it, but the guest reports the end only once someone has read all the output.
             process.ended_as.send_replace(Some(SIGNAL_EXIT + SIGKILL));
             process.killed.send_replace(true);
         }
-        Ok(Empty {})
+        Ok(())
     }
 
     /// Stop the microVM of a container, whose process then has the exit status `code`.
     async fn end_container(&self, task: &Task, code: u32) -> Result<Empty, Status> {
         let process = &task.init;
+        self.end_pod(task).await;
         process.ended_as.send_replace(Some(code));
         if let Err(e) = self.stop_vm(task).await {
             process.ended_as.send_replace(None);
@@ -713,7 +888,7 @@ impl Shared {
         };
         if started {
             // `supervise` records the end once the last output is through.
-            task.gone.send_replace(true);
+            task.vm.gone.send_replace(true);
         } else {
             self.end_task(task, code).await;
         }
@@ -730,7 +905,14 @@ impl Shared {
                 "a running process cannot be deleted",
             ));
         }
-        if request.exec_id.is_empty() {
+        if request.exec_id.is_empty() && task.is_guest() {
+            if process.state() == State::Created {
+                self.finish(&process, SIGNAL_EXIT + SIGKILL).await;
+            }
+            let (vm, id) = (Arc::clone(&task.vm), request.id.clone());
+            blocking(move || vm.share.as_ref().map_or(Ok(()), |share| share.remove(&id))).await?;
+            self.tasks.lock().await.tasks.remove(&request.id);
+        } else if request.exec_id.is_empty() {
             self.runtime.stop_container_vm(&request.id).await?;
             if process.state() == State::Created {
                 self.end_task(&task, SIGNAL_EXIT + SIGKILL).await;
