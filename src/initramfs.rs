@@ -147,7 +147,12 @@ fn apply_oci_layer(tree: &mut BTreeMap<String, FsEntry>, layer_bytes: &[u8]) -> 
 
         let header_mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
         let kind = entry.header().entry_type();
-        let owner = |what: &str, id: std::io::Result<u64>| {
+        let numeric = entry.header().as_old();
+        let owner = |what: &str, field: &[u8], id: std::io::Result<u64>| {
+            // An empty number is 0 to other runtimes and an error to the `tar` crate.
+            if field.iter().all(|byte| matches!(byte, 0 | b' ')) {
+                return Ok(0);
+            }
             id.ok()
                 .and_then(|id| u32::try_from(id).ok())
                 .ok_or_else(|| {
@@ -156,8 +161,8 @@ fn apply_oci_layer(tree: &mut BTreeMap<String, FsEntry>, layer_bytes: &[u8]) -> 
                     ))
                 })
         };
-        let uid = owner("uid", entry.header().uid())?;
-        let gid = owner("gid", entry.header().gid())?;
+        let uid = owner("uid", &numeric.uid, entry.header().uid())?;
+        let gid = owner("gid", &numeric.gid, entry.header().gid())?;
         let entry_of = |mode: u32, node: FsNode| FsEntry {
             mode,
             uid,
@@ -569,6 +574,19 @@ mod tests {
         assert_eq!(&fields[8..32], b"000081c0000003e8000003e9");
         let init = cpio.windows(5).position(|w| w == b"init\0").unwrap();
         assert_eq!(&cpio[init - 110 + 22..init - 110 + 38], b"0000000000000000");
+    }
+
+    #[test]
+    fn an_owner_that_is_no_number_is_refused() {
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        header.as_old_mut().uid = *b"nobody\0\0";
+        let mut layer = Builder::new(Vec::new());
+        layer
+            .append_data(&mut header, "home", std::io::empty())
+            .unwrap();
+        let refused = Rootfs::from_layers(&[layer.into_inner().unwrap()]);
+        assert!(matches!(refused, Err(FabricError::InvalidState(_))));
     }
 
     #[test]
