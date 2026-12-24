@@ -8,10 +8,12 @@ use std::path::PathBuf;
 
 use common::task::{exec_spec, soon, Bundle, ShimServer, PATIENCE};
 use common::{
-    text, texts, Guest, Request, Value, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_SIGNAL, VM_STOP,
+    text, texts, variables, Guest, Request, Value, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_SIGNAL,
+    VM_STOP,
 };
 use containerd_shim_protos::api;
 use containerd_shim_protos::protobuf::MessageField;
+use serde_json::json;
 use ttrpc::context::{with_duration, Context};
 use ttrpc::Code;
 
@@ -62,9 +64,13 @@ impl Pod {
     }
 
     async fn try_create(&self, id: &str, args: &[&str]) -> ttrpc::Result<()> {
+        self.create_in(&self.bundle(id, args), id).await
+    }
+
+    async fn create_in(&self, bundle: &Bundle, id: &str) -> ttrpc::Result<()> {
         let request = api::CreateTaskRequest {
             id: id.into(),
-            bundle: self.bundle(id, args).path.display().to_string(),
+            bundle: bundle.path.display().to_string(),
             ..Default::default()
         };
         self.shim.client.create(ctx(), &request).await.map(drop)
@@ -209,6 +215,36 @@ async fn the_containers_of_a_pod_share_its_microvm() {
     std::fs::write(share.join("web/own"), "changed").expect("write");
     let snapshot = pod.dir.path().join("web/rootfs/own");
     assert_eq!(std::fs::read_to_string(snapshot).expect("snapshot"), "web");
+}
+
+#[tokio::test]
+async fn each_container_of_a_pod_has_its_own_process_state() {
+    let pod = Pod::running().await;
+    for (id, uid) in [("web", 1000_i64), ("db", 2000)] {
+        let bundle = Bundle::named(pod.dir.path(), id);
+        bundle.configure(|config| {
+            config["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
+            config["process"]["user"] = json!({"uid": uid, "gid": uid + 1, "umask": 7});
+            config["process"]["env"] = json!([format!("NAME={id}")]);
+        });
+        pod.create_in(&bundle, id).await.expect("create");
+        pod.try_start(id, "").await.expect("start");
+        let shell = pod.shells().pop().expect("a shell");
+        assert_eq!(shell.field(6), &variables(&[("NAME", id)]));
+        let Value::Map(state) = shell.field(8) else {
+            panic!("no process state in {shell:?}");
+        };
+        let int = |value: i128| Value::Int(value);
+        assert_eq!(
+            state[..4],
+            [
+                (int(1), int(uid.into())),
+                (int(2), int((uid + 1).into())),
+                (int(3), Value::Array(Vec::new())),
+                (int(4), int(7))
+            ]
+        );
+    }
 }
 
 #[tokio::test]
