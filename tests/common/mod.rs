@@ -7,6 +7,7 @@
 
 pub mod task;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,7 @@ use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 // The request indices, read from `DaemonControlReq` in `fabric-node/src/daemon.rs` and never from the crate under test.
 pub const VM_BOOT: u32 = 7;
@@ -25,6 +26,7 @@ pub const VM_WAIT: u32 = 16;
 pub const VM_BOOT_INTERACTIVE: u32 = 17;
 pub const VM_EXEC: u32 = 18;
 pub const VM_SHELL: u32 = 19;
+pub const VM_SIGNAL: u32 = 36;
 
 const ACK: u32 = 6;
 const ERROR: u32 = 7;
@@ -56,10 +58,11 @@ pub enum Wait {
 pub enum Value {
     Null,
     Bool(bool),
-    Int(i64),
+    Int(i128),
     Text(String),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
+    Map(Vec<(Value, Value)>),
 }
 
 pub fn text(s: &str) -> Value {
@@ -68,6 +71,34 @@ pub fn text(s: &str) -> Value {
 
 pub fn texts(items: &[&str]) -> Value {
     Value::Array(items.iter().map(|s| text(s)).collect())
+}
+
+pub fn ints(items: &[i128]) -> Value {
+    Value::Array(items.iter().copied().map(Value::Int).collect())
+}
+
+/// An environment as the requests carry it.
+pub fn variables(items: &[(&str, &str)]) -> Value {
+    let pair = |(name, value): &(&str, &str)| Value::Array(vec![text(name), text(value)]);
+    Value::Array(items.iter().map(pair).collect())
+}
+
+/// A structure whose fields are numbered from 1, as those of `fabric_schema::exec` are.
+pub fn numbered(fields: Vec<Value>) -> Value {
+    Value::Map((1..).map(Value::Int).zip(fields).collect())
+}
+
+/// `ProcessAttributes` with this user, group, supplementary groups and umask, and nothing else set.
+pub fn attributes(uid: i128, gid: i128, groups: &[i128], umask: i128) -> Value {
+    numbered(vec![
+        Value::Int(uid),
+        Value::Int(gid),
+        ints(groups),
+        Value::Int(umask),
+        numbered(vec![Value::Int(0), Value::Int(0)]),
+        Value::Array(Vec::new()),
+        numbered(vec![Value::Int(0), Value::Int(0), Value::Int(0)]),
+    ])
 }
 
 fn value(d: &mut Decoder<'_>) -> Value {
@@ -83,7 +114,11 @@ fn value(d: &mut Decoder<'_>) -> Value {
             let len = d.array().expect("array").expect("definite array");
             Value::Array((0..len).map(|_| value(d)).collect())
         }
-        _ => Value::Int(d.i64().expect("integer")),
+        Type::Map => {
+            let len = d.map().expect("map").expect("definite map");
+            Value::Map((0..len).map(|_| (value(d), value(d))).collect())
+        }
+        _ => Value::Int(d.int().expect("integer").into()),
     }
 }
 
@@ -121,9 +156,11 @@ pub enum Guest {
     Refuse(&'static str),
     /// Accept a `VmShell` and end the stream without an exit status, as a guest that dies does.
     Vanish,
-    /// Run a `VmShell` that says nothing and does not end by itself.
+    /// Run a `VmShell` that says nothing and ends with the first signal it gets.
     Stay,
-    /// Choose by the arguments of a `VmShell`, without the `env` that sets its environment.
+    /// Run a `VmShell` that names each signal it gets on standard output, and ends only with `SIGKILL`.
+    Trap,
+    /// Choose by the arguments of a `VmShell`.
     Choose(fn(&[String]) -> Guest),
 }
 
@@ -137,6 +174,12 @@ struct Daemon {
     wait: Mutex<Wait>,
     /// The initramfs of each `VmBoot`, read when the request arrives: the runtime removes the file once the run is over.
     boot_initrds: Mutex<Vec<Vec<u8>>>,
+    /// Where signals go to, by the id of the running command.
+    commands: Mutex<BTreeMap<Vec<u8>, mpsc::UnboundedSender<i128>>>,
+    /// How many signals to refuse as a guest does that has not started the command yet.
+    refuse_signals: Mutex<u32>,
+    /// Whether this is a daemon from before `VmSignal`.
+    older: Mutex<bool>,
 }
 
 pub struct FakeFabricd {
@@ -156,6 +199,9 @@ impl FakeFabricd {
             refuse_stop: Mutex::new(false),
             wait: Mutex::new(Wait::Exited(String::new())),
             boot_initrds: Mutex::default(),
+            commands: Mutex::default(),
+            refuse_signals: Mutex::default(),
+            older: Mutex::default(),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -193,6 +239,23 @@ impl FakeFabricd {
     /// The initramfs files the `VmBoot` requests named, as they were when each arrived.
     pub fn boot_initrds(&self) -> Vec<Vec<u8>> {
         self.daemon.boot_initrds.lock().expect("initrds").clone()
+    }
+
+    /// The `VmSignal` requests for the microVM that is here.
+    pub fn signals(&self) -> Vec<Request> {
+        let mut signals = self.requests(VM_SIGNAL);
+        signals.retain(|signal| signal.field(0) == &text(VM_ID));
+        signals
+    }
+
+    /// Refuse the next `count` signals although their command runs.
+    pub fn refuse_signals(&self, count: u32) {
+        *self.daemon.refuse_signals.lock().expect("refuse_signals") = count;
+    }
+
+    /// Answer as a daemon from before `VmSignal` does.
+    pub fn become_older(&self) {
+        *self.daemon.older.lock().expect("older") = true;
     }
 
     /// Whether to answer `VmStop` with an error and leave the microVM running.
@@ -360,38 +423,82 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                     Guest::Choose(choose) => choose(&command(request.field(1))),
                     guest => guest.clone(),
                 };
+                let Value::Bytes(id) = request.field(7).clone() else {
+                    panic!("a shell without an id cannot be signalled: {request:?}");
+                };
+                assert_eq!(id.len(), 16);
+                let (sender, signals) = mpsc::unbounded_channel();
+                daemon
+                    .commands
+                    .lock()
+                    .expect("commands")
+                    .insert(id.clone(), sender);
                 tokio::select! {
-                    () = shell(stream, guest) => {}
+                    () = shell(stream, guest, signals) => {}
                     _ = running.wait_for(|running| !*running) => {}
                 }
+                daemon.commands.lock().expect("commands").remove(&id);
                 return;
+            }
+            VM_SIGNAL if *daemon.older.lock().expect("older") => {
+                // It cannot decode the request, and gives the connection up.
+                let reply = error("decode control request: unknown enum variant 36");
+                return write_frame(&mut stream, &reply).await;
+            }
+            VM_SIGNAL => {
+                let reply = match signal(&daemon, &request) {
+                    Ok(()) => variant(ACK, 0, |_| {}),
+                    Err(message) => error(message),
+                };
+                write_frame(&mut stream, &reply).await;
             }
             other => write_frame(&mut stream, &error(&format!("no request {other} here"))).await,
         }
     }
 }
 
-/// The arguments of a shell, less a leading `env -- NAME=value...`.
+/// Deliver a `VmSignal`, or say as the guest does why not.
+fn signal(daemon: &Daemon, request: &Request) -> Result<(), &'static str> {
+    let [Value::Text(vm), Value::Bytes(id), Value::Int(number), Value::Bool(_)] =
+        request.fields.as_slice()
+    else {
+        panic!("a signal of another form: {request:?}");
+    };
+    if vm != VM_ID {
+        return Err("no such microVM");
+    }
+    let commands = daemon.commands.lock().expect("commands");
+    let command = commands
+        .get(id)
+        .ok_or("no command with this id is running")?;
+    let mut refuse = daemon.refuse_signals.lock().expect("refuse_signals");
+    if *refuse > 0 {
+        *refuse -= 1;
+        return Err("no command with this id is running");
+    }
+    // Fails for a command that is ending, which is a zombie to a real guest.
+    let _ = command.send(*number);
+    Ok(())
+}
+
+/// The arguments of a shell.
 fn command(argv: &Value) -> Vec<String> {
     let Value::Array(argv) = argv else {
         panic!("a shell without arguments");
     };
-    let mut argv: Vec<String> = argv
-        .iter()
+    argv.iter()
         .map(|arg| match arg {
             Value::Text(arg) => arg.clone(),
             other => panic!("the argument {other:?}"),
         })
-        .collect();
-    if argv.starts_with(&["env".into(), "--".into()]) {
-        argv.drain(..2);
-        let variables = argv.iter().take_while(|arg| arg.contains('=')).count();
-        argv.drain(..variables);
-    }
-    argv
+        .collect()
 }
 
-async fn shell(mut stream: UnixStream, guest: Guest) {
+fn killed_by(signal: i128) -> Vec<u8> {
+    shell_exit(128 + i32::try_from(signal).expect("a signal"))
+}
+
+async fn shell(mut stream: UnixStream, guest: Guest, mut signals: mpsc::UnboundedReceiver<i128>) {
     if let Guest::Refuse(message) = guest {
         return write_frame(&mut stream, &error(message)).await;
     }
@@ -431,7 +538,24 @@ async fn shell(mut stream: UnixStream, guest: Guest) {
             write_frame(&mut stream, &shell_exit(exit_code)).await;
         }
         Guest::Vanish => {}
-        Guest::Stay => while read_frame(&mut stream).await.is_some() {},
+        Guest::Stay => {
+            let client = async { while read_frame(&mut stream).await.is_some() {} };
+            let signal = tokio::select! {
+                () = client => return,
+                signal = signals.recv() => signal,
+            };
+            let signal = signal.expect("the daemon holds the sender");
+            write_frame(&mut stream, &killed_by(signal)).await;
+        }
+        Guest::Trap => {
+            while let Some(signal) = signals.recv().await {
+                if signal == 9 {
+                    return write_frame(&mut stream, &killed_by(signal)).await;
+                }
+                let line = format!("signal {signal}\n");
+                write_frame(&mut stream, &shell_bytes(1, line.as_bytes())).await;
+            }
+        }
         Guest::Exec { .. } | Guest::Refuse(_) | Guest::Choose(_) => {
             unreachable!("handled before the stream starts")
         }

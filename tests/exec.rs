@@ -8,8 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    text, texts, FakeFabricd, Guest, Value, Wait, SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE,
-    VM_EXEC, VM_ID, VM_SHELL, VM_SNAPSHOT, VM_STOP, VM_WAIT,
+    attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, Wait,
+    SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL, VM_SNAPSHOT, VM_STOP,
+    VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
@@ -220,20 +221,21 @@ async fn a_command_with_collected_output_runs_through_vm_exec() {
     let handle = host.runtime.exec("pod-1", request).await.expect("exec");
     let [sent] = host.fabricd.requests(VM_EXEC).try_into().expect("one exec");
     let traceparent = format!("00-{}-{}-01", "ab".repeat(16), "01".repeat(8));
-    let pair = |k: &str, v: &str| Value::Array(vec![text(k), text(v)]);
     assert_eq!(
         sent.fields,
         [
             text(VM_ID),
             texts(&["/bin/app", "--check"]),
             text("/srv"),
-            Value::Array(vec![
-                pair("LANG", "C"),
-                pair("TRACEPARENT", &traceparent),
-                pair("TRACESTATE", "vendor=1"),
-                pair("BAGGAGE", "tenant=a%2C%20b=1"),
+            variables(&[
+                ("LANG", "C"),
+                ("TRACEPARENT", &traceparent),
+                ("TRACESTATE", "vendor=1"),
+                ("BAGGAGE", "tenant=a%2C%20b=1"),
             ]),
             Value::Bytes(Vec::new()),
+            Value::Bytes(handle.exec_id.to_vec()),
+            attributes(0, 0, &[], 0o022),
         ]
     );
     let Some(ExecProcess::Finished(output)) = host.runtime.take_exec(handle.exec_id).await else {
@@ -277,12 +279,14 @@ async fn a_terminal_runs_through_vm_shell() {
         sent.fields,
         [
             text(VM_ID),
-            // The shell request has no environment field, so `env` sets it.
-            texts(&["env", "--", "LANG=C", "/bin/sh", "-i"]),
+            texts(&["/bin/sh", "-i"]),
             text("/srv"),
             Value::Bool(true),
             Value::Int(50),
             Value::Int(132),
+            variables(&[("LANG", "C")]),
+            Value::Bytes(handle.exec_id.to_vec()),
+            attributes(0, 0, &[], 0o022),
         ]
     );
 
@@ -397,51 +401,93 @@ async fn an_exec_needs_a_pod_and_a_command() {
         .expect_err("no command");
     assert!(matches!(err, FabricError::InvalidState(_)), "{err}");
 
-    let mut request = spec(&["A=B"]);
-    request.pty = true;
+    let mut request = spec(&["/bin/app"]);
+    request.env.push(("A=B".into(), "C".into()));
     let err = host
         .runtime
         .exec("pod-1", request)
         .await
-        .expect_err("env would take it as a variable");
-    assert!(matches!(err, FabricError::Unsupported(_)), "{err}");
-    assert!(host.fabricd.requests(VM_SHELL).is_empty());
+        .expect_err("the guest would take it as another variable");
+    assert!(matches!(err, FabricError::InvalidState(_)), "{err}");
+    assert!(host.fabricd.requests(VM_EXEC).is_empty());
 }
 
-/// The guest agent runs every process as root with the state its own init has, so a request for anything else must not look as if it had been honoured.
+/// The index of `process` is 6 in `VmExec` and 8 in `VmShell`, and its fields are numbered as in `ProcessAttributes`.
 #[tokio::test]
-async fn state_the_guest_cannot_reproduce_is_refused() {
+async fn the_whole_process_state_reaches_the_guest() {
+    let mut request = spec(&["/bin/app"]);
+    request.uid = 1000;
+    request.gid = 1001;
+    request.state.umask = 0o077;
+    request.state.groups = vec![27, 1002];
+    request.state.signals = SignalState {
+        blocked: 1 << 9,
+        ignored: 1 << 63,
+    };
+    request.state.rlimits = vec![ResourceLimit {
+        resource: 7,
+        soft: 1024,
+        hard: u64::MAX,
+    }];
+    request.state.dropped_caps = DroppedCapabilities {
+        bounding: !1,
+        inheritable: u64::MAX,
+        ambient: 1 << 40,
+    };
+    let expected = numbered(vec![
+        Value::Int(1000),
+        Value::Int(1001),
+        ints(&[27, 1002]),
+        Value::Int(0o077),
+        numbered(vec![Value::Int(1 << 9), Value::Int(1 << 63)]),
+        Value::Array(vec![numbered(vec![
+            Value::Int(7),
+            Value::Int(1024),
+            Value::Int(u64::MAX.into()),
+        ])]),
+        numbered(vec![
+            Value::Int((u64::MAX - 1).into()),
+            Value::Int(u64::MAX.into()),
+            Value::Int(1 << 40),
+        ]),
+    ]);
+
+    let host = host_with_pod(Guest::Exec {
+        exit_code: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
+    .await;
+    host.runtime
+        .exec("pod-1", request.clone())
+        .await
+        .expect("collected");
+    let [sent] = host.fabricd.requests(VM_EXEC).try_into().expect("one exec");
+    assert_eq!(sent.field(6), &expected);
+
+    let host = host_with_pod(Guest::Stay).await;
+    request.state.stdin = StdioMode::Pipe;
+    host.runtime.exec("pod-1", request).await.expect("streamed");
+    let [sent] = host
+        .fabricd
+        .requests(VM_SHELL)
+        .try_into()
+        .expect("one shell");
+    assert_eq!(sent.field(8), &expected);
+}
+
+#[tokio::test]
+async fn state_no_process_can_have_is_refused_before_it_is_sent() {
     type Change = fn(&mut ExecSpec);
-    let changes: [(&str, Change); 9] = [
-        ("uid", |s| s.uid = 1000),
-        ("gid", |s| s.gid = 1000),
-        ("umask", |s| s.state.umask = 0o077),
-        ("groups", |s| s.state.groups = vec![27]),
-        ("blocked signals", |s| {
-            s.state.signals = SignalState {
-                blocked: 1,
-                ignored: 0,
-            }
-        }),
-        ("ignored signals", |s| {
-            s.state.signals = SignalState {
-                blocked: 0,
-                ignored: 1,
-            }
-        }),
-        ("rlimits", |s| {
+    let changes: [(&str, Change); 4] = [
+        ("umask", |s| s.state.umask = 0o1000),
+        ("user", |s| s.uid = u32::MAX),
+        ("limit", |s| {
             s.state.rlimits = vec![ResourceLimit {
                 resource: 7,
-                soft: 1024,
-                hard: 1024,
+                soft: 2,
+                hard: 1,
             }];
-        }),
-        ("capabilities", |s| {
-            s.state.dropped_caps = DroppedCapabilities {
-                bounding: 1,
-                inheritable: 0,
-                ambient: 0,
-            };
         }),
         ("terminal without a pty", |s| {
             s.state.stdin = StdioMode::Tty { rows: 1, cols: 1 }
@@ -452,10 +498,29 @@ async fn state_the_guest_cannot_reproduce_is_refused() {
         let mut request = spec(&["/bin/app"]);
         change(&mut request);
         let err = host.runtime.exec("pod-1", request).await.expect_err(what);
-        assert!(matches!(err, FabricError::Unsupported(_)), "{what}: {err}");
+        assert!(
+            matches!(err, FabricError::Schema(_) | FabricError::Unsupported(_)),
+            "{what}: {err}"
+        );
     }
     assert!(host.fabricd.requests(VM_EXEC).is_empty());
     assert!(host.fabricd.requests(VM_SHELL).is_empty());
+}
+
+/// Such a daemon would skip the fields it does not know and run the command as root.
+#[tokio::test]
+async fn a_daemon_that_ignores_process_state_gets_no_pod() {
+    let host = host(Guest::Stay).await;
+    host.fabricd.become_older();
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    let err = host
+        .runtime
+        .create_pod_microvm("pod-1", &image)
+        .await
+        .expect_err("too old");
+    assert!(matches!(err, FabricError::Unsupported(_)), "{err}");
+    assert!(host.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
+    assert_eq!(work_files(&host), 0);
 }
 
 /// What a caller captured about its own terminal is not a request to change the guest.

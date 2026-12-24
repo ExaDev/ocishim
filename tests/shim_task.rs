@@ -10,7 +10,8 @@ use common::task::{
     connect, exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, PATIENCE,
 };
 use common::{
-    text, texts, FakeFabricd, Guest, Value, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_STOP,
+    attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value,
+    VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_STOP,
 };
 use containerd_shim_protos::api;
 use containerd_shim_protos::protobuf::{Message, MessageField};
@@ -151,13 +152,24 @@ impl Shim {
     }
 
     async fn kill(&self, exec_id: &str, signal: u32) -> ttrpc::Result<()> {
+        self.signal(exec_id, signal, false).await
+    }
+
+    async fn signal(&self, exec_id: &str, signal: u32, all: bool) -> ttrpc::Result<()> {
         let request = api::KillRequest {
             id: "box".into(),
             exec_id: exec_id.into(),
             signal,
+            all,
             ..Default::default()
         };
         self.client.kill(ctx(), &request).await.map(drop)
+    }
+
+    /// The id the guest knows each process by, in the order they were started.
+    fn guest_ids(&self) -> Vec<Value> {
+        let shells = self.fabricd.requests(VM_SHELL);
+        shells.iter().map(|shell| shell.field(7).clone()).collect()
     }
 
     async fn delete(&self, exec_id: &str) -> ttrpc::Result<api::DeleteResponse> {
@@ -206,13 +218,20 @@ fn refused<T: std::fmt::Debug>(result: ttrpc::Result<T>, code: Code) {
     }
 }
 
-/// `print` says what it was called with, and anything else stays until it is ended.
+/// `print` says what it was called with, `trap` survives signals, and anything else stays until it is ended.
 fn guests(args: &[String]) -> Guest {
     match args.first().map(String::as_str) {
         Some("print") => Guest::Print {
             stdout: args[1..].join(" ").into_bytes(),
             stderr: b"warning".to_vec(),
             exit_code: 7,
+        },
+        Some("trap") => Guest::Trap,
+        // More than a pipe holds.
+        Some("flood") => Guest::Print {
+            stdout: vec![b'x'; 4 << 20],
+            stderr: Vec::new(),
+            exit_code: 0,
         },
         _ => Guest::Stay,
     }
@@ -259,11 +278,12 @@ async fn a_container_runs_from_create_to_shutdown() {
         shell.fields[..4],
         [
             text(VM_ID),
-            texts(&["env", "--", "LANG=C", "/bin/app", "serve"]),
+            texts(&["/bin/app", "serve"]),
             text("/srv"),
             Value::Bool(false),
         ]
     );
+    assert_eq!(shell.field(6), &variables(&[("LANG", "C")]));
     assert_eq!(
         shim.state("").await.status.enum_value(),
         Ok(api::Status::RUNNING)
@@ -358,23 +378,173 @@ async fn ending_the_container_ends_its_execs_first() {
     assert_eq!((shim.wait("side").await, shim.wait("").await), (137, 143));
     assert_eq!(shim.fabricd.requests(VM_STOP).len(), 1);
     refused(shim.kill("", 9).await, Code::NOT_FOUND);
+    let [signal] = shim.fabricd.signals().try_into().expect("one signal");
+    assert_eq!(
+        signal.fields,
+        [
+            text(VM_ID),
+            shim.guest_ids()[0].clone(),
+            Value::Int(15),
+            Value::Bool(false),
+        ]
+    );
     shim.events.expect_no_more().await;
 }
 
 #[tokio::test]
-async fn a_signal_that_cannot_be_delivered_is_refused_and_changes_nothing() {
-    let mut shim = Shim::run(Guest::Choose(guests)).await;
+async fn a_signal_reaches_the_process_it_is_for_and_no_other() {
+    let mut shim = shim(Guest::Choose(guests)).await;
+    shim.bundle
+        .configure(|config| config["process"]["args"] = json!(["trap"]));
+    let mut stdout = OutputFifo::new(&shim.bundle, "out");
+    let request = api::CreateTaskRequest {
+        stdout: stdout.path.clone(),
+        ..shim.create_request()
+    };
+    shim.create(request).await;
+    shim.start().await;
     shim.exec("side", &["sleep"]).await;
-    refused(shim.kill("", 10).await, Code::UNIMPLEMENTED);
-    refused(shim.kill("side", 9).await, Code::UNIMPLEMENTED);
+
+    // Even one whose default is to end the process does not end one that handles it.
+    shim.kill("", 10).await.expect("SIGUSR1");
+    stdout.expect(b"signal 10\n").await;
+    shim.kill("", 15).await.expect("SIGTERM");
+    stdout.expect(b"signal 15\n").await;
+    shim.signal("side", 12, true).await.expect("SIGUSR2");
+    assert_eq!(shim.events.next().await, "/tasks/exit box side 140");
+    assert_eq!(
+        shim.state("").await.status.enum_value(),
+        Ok(api::Status::RUNNING)
+    );
     assert!(shim.fabricd.is_running());
-    for exec_id in ["", "side"] {
-        assert_eq!(
-            shim.state(exec_id).await.status.enum_value(),
-            Ok(api::Status::RUNNING)
-        );
+
+    let ids = shim.guest_ids();
+    assert_ne!(ids[0], ids[1]);
+    let sent: Vec<_> = shim
+        .fabricd
+        .signals()
+        .into_iter()
+        .map(|signal| signal.fields[1..].to_vec())
+        .collect();
+    let signal = |id: &Value, number, all| vec![id.clone(), Value::Int(number), Value::Bool(all)];
+    assert_eq!(
+        sent,
+        [
+            signal(&ids[0], 10, false),
+            signal(&ids[0], 15, false),
+            signal(&ids[1], 12, true),
+        ]
+    );
+    refused(shim.kill("side", 12).await, Code::NOT_FOUND);
+    for number in [0, 65] {
+        refused(shim.kill("", number).await, Code::INVALID_ARGUMENT);
     }
     shim.events.expect_no_more().await;
+}
+
+/// The guest refuses a signal for a command it has not started yet.
+#[tokio::test]
+async fn a_signal_sent_straight_after_the_start_is_not_lost() {
+    let mut shim = Shim::run(Guest::Stay).await;
+    shim.fabricd.refuse_signals(2);
+    shim.kill("", 15).await.expect("kill");
+    assert_eq!(shim.wait("").await, 143);
+    assert_eq!(shim.fabricd.signals().len(), 3);
+    assert_eq!(shim.events.next().await, "/tasks/exit box box 143");
+}
+
+/// The guest reports the end of a process only after the last of its output, which here no one reads.
+#[tokio::test]
+async fn an_exec_can_be_killed_while_its_output_is_stuck() {
+    let mut shim = Shim::run(Guest::Choose(guests)).await;
+    let stdout = OutputFifo::new(&shim.bundle, "out");
+    let request = api::ExecProcessRequest {
+        stdout: stdout.path.clone(),
+        ..exec_request("side", &["flood"])
+    };
+    shim.client.exec(ctx(), &request).await.expect("exec");
+    shim.client
+        .start(ctx(), &process("box", "side"))
+        .await
+        .expect("start");
+    shim.kill("side", 9).await.expect("kill");
+    assert_eq!(shim.wait("side").await, 137);
+    assert!(shim.fabricd.is_running());
+    shim.events.next().await;
+}
+
+#[tokio::test]
+async fn a_signal_for_a_process_that_was_not_started_is_refused() {
+    let mut shim = shim(Guest::Stay).await;
+    shim.create(shim.create_request()).await;
+    refused(shim.kill("", 10).await, Code::FAILED_PRECONDITION);
+    shim.start().await;
+    let request = exec_request("side", &["sleep"]);
+    shim.client.exec(ctx(), &request).await.expect("exec");
+    assert_eq!(shim.events.next().await, "/tasks/exec-added box side");
+    refused(shim.kill("side", 9).await, Code::FAILED_PRECONDITION);
+    assert!(shim.fabricd.signals().is_empty());
+    assert!(shim.fabricd.is_running());
+    shim.events.expect_no_more().await;
+}
+
+/// Numbers of limits and capabilities are those of Linux.
+#[tokio::test]
+async fn a_process_starts_with_the_state_its_configuration_asks_for() {
+    let mut shim = shim(Guest::Stay).await;
+    shim.bundle.configure(|config| {
+        let process = &mut config["process"];
+        process["user"] = json!({"uid": 1000, "gid": 1001, "umask": 63, "additionalGids": [27]});
+        process["rlimits"] = json!([{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": u64::MAX}]);
+        process["capabilities"] = json!({"bounding": ["CAP_CHOWN", "CAP_KILL"]});
+    });
+    shim.create(shim.create_request()).await;
+    shim.start().await;
+    // An exec without capabilities of its own has those of the container.
+    shim.exec("side", &["sleep"]).await;
+
+    let state = |uid, gid, groups: &[i128], umask, limits| {
+        numbered(vec![
+            Value::Int(uid),
+            Value::Int(gid),
+            ints(groups),
+            Value::Int(umask),
+            numbered(vec![Value::Int(0), Value::Int(0)]),
+            Value::Array(limits),
+            numbered(vec![
+                Value::Int((!0b10_0001_u64).into()),
+                Value::Int(u64::MAX.into()),
+                Value::Int(u64::MAX.into()),
+            ]),
+        ])
+    };
+    let open_files = numbered(vec![
+        Value::Int(7),
+        Value::Int(1024),
+        Value::Int(u64::MAX.into()),
+    ]);
+    let shells = shim.fabricd.requests(VM_SHELL);
+    let sent: Vec<_> = shells.iter().map(|shell| shell.field(8)).collect();
+    assert_eq!(
+        sent,
+        [
+            &state(1000, 1001, &[27], 0o077, vec![open_files]),
+            &state(0, 0, &[], 0o022, Vec::new()),
+        ]
+    );
+    assert_ne!(sent[1], &attributes(0, 0, &[], 0o022));
+}
+
+/// It would run every process as root without saying so.
+#[tokio::test]
+async fn a_daemon_that_ignores_process_state_gets_no_container() {
+    let shim = shim(Guest::Stay).await;
+    shim.fabricd.become_older();
+    refused(
+        shim.client.create(ctx(), &shim.create_request()).await,
+        Code::UNIMPLEMENTED,
+    );
+    assert!(shim.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
 }
 
 #[tokio::test]
@@ -470,7 +640,7 @@ async fn a_terminal_is_sized_and_everything_it_shows_is_standard_output() {
     shim.start().await;
     let [shell] = shim.fabricd.requests(VM_SHELL).try_into().expect("shell");
     assert_eq!(
-        shell.fields[3..],
+        shell.fields[3..6],
         [Value::Bool(true), Value::Int(50), Value::Int(120)]
     );
     shim.client
@@ -592,8 +762,9 @@ async fn what_does_not_fit_the_state_of_a_task_is_refused_by_its_code() {
 #[tokio::test]
 async fn a_container_the_microvm_cannot_honour_is_refused_before_boot() {
     let mut shim = shim(Guest::Stay).await;
-    shim.bundle
-        .configure(|config| config["process"]["user"]["uid"] = json!(1000));
+    shim.bundle.configure(|config| {
+        config["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind"]}]);
+    });
     refused(
         shim.client.create(ctx(), &shim.create_request()).await,
         Code::UNIMPLEMENTED,
