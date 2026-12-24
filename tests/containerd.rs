@@ -224,10 +224,12 @@ async fn containerd_runs_containers_through_the_shim() {
         .pop()
         .expect("a shell");
     assert_eq!(shell.field(2), &common::text("/srv"));
-    let Value::Array(argv) = shell.field(1) else {
-        panic!("no arguments in {shell:?}");
+    assert_eq!(shell.field(1), &common::texts(&["serve"]));
+    let Value::Array(env) = shell.field(6) else {
+        panic!("no environment in {shell:?}");
     };
-    assert!(argv.contains(&common::text("LANG=C")), "{argv:?}");
+    let lang = Value::Array(vec![common::text("LANG"), common::text("C")]);
+    assert!(env.contains(&lang), "{env:?}");
 
     let output = containerd
         .command(&["tasks", "exec", "--exec-id", "side", "two", "print", "c"])
@@ -256,13 +258,45 @@ async fn containerd_runs_containers_through_the_shim() {
     containerd.ctr(&["containers", "delete", "two"]).await;
     assert_eq!(containerd.bundles(), Vec::<PathBuf>::new());
 
+    containerd
+        .ctr(&["run", "-d", runtime, "--user=1000", IMAGE, "user", "serve"])
+        .await;
+    let shell = containerd
+        .fabricd
+        .requests(VM_SHELL)
+        .pop()
+        .expect("a shell");
+    let Value::Map(process) = shell.field(8) else {
+        panic!("no process state in {shell:?}");
+    };
+    assert_eq!(process[0], (Value::Int(1), Value::Int(1000)));
+    // `ctr` limits the open files of every container.
+    assert_ne!(process[5], (Value::Int(6), Value::Array(Vec::new())));
+    // The process itself gets the signal, and its end is what stops the microVM.
+    containerd
+        .ctr(&["tasks", "kill", "-s", "SIGTERM", "user"])
+        .await;
+    soon(async {
+        while !containerd.ctr(&["tasks", "ls"]).await.contains("STOPPED") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(!containerd.fabricd.is_running());
+    assert_eq!(containerd.fabricd.signals().len(), 1);
+    let deleted = containerd.command(&["tasks", "delete", "user"]).await;
+    let errors = String::from_utf8_lossy(&deleted.stderr);
+    assert!(deleted.status.success(), "{errors}");
+    assert!(errors.contains("exit code 143"), "{errors}");
+    containerd.ctr(&["containers", "delete", "user"]).await;
+
     // Refused by the shim, and reported by containerd with the shim's own words.
     let refused = containerd
         .command(&[
             "run",
             "--rm",
             runtime,
-            "--user=1000",
+            "--mount=type=bind,src=/etc,dst=/data,options=rbind:ro",
             IMAGE,
             "three",
             "print",
@@ -270,6 +304,6 @@ async fn containerd_runs_containers_through_the_shim() {
         .await;
     assert!(!refused.status.success());
     let errors = String::from_utf8_lossy(&refused.stderr);
-    assert!(errors.contains("runs processes as root"), "{errors}");
+    assert!(errors.contains("host files cannot be mounted"), "{errors}");
     containerd.process.kill().await.expect("stop containerd");
 }
