@@ -519,7 +519,7 @@ async fn a_process_starts_with_the_state_its_configuration_asks_for() {
 #[tokio::test]
 async fn a_daemon_that_ignores_process_state_gets_no_container() {
     let shim = shim(Guest::Stay).await;
-    shim.fabricd.become_older();
+    shim.fabricd.report(None);
     refused(
         shim.client.create(ctx(), &shim.create_request()).await,
         Code::UNIMPLEMENTED,

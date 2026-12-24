@@ -18,6 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 
 // The request indices, read from `DaemonControlReq` in `fabric-node/src/daemon.rs` and never from the crate under test.
+pub const STATUS: u32 = 0;
 pub const VM_BOOT: u32 = 7;
 pub const VM_LIST: u32 = 8;
 pub const VM_SNAPSHOT: u32 = 9;
@@ -28,6 +29,7 @@ pub const VM_EXEC: u32 = 18;
 pub const VM_SHELL: u32 = 19;
 pub const VM_SIGNAL: u32 = 36;
 
+const STATUS_REPLY: u32 = 0;
 const ACK: u32 = 6;
 const ERROR: u32 = 7;
 const VM_INFO: u32 = 8;
@@ -36,6 +38,12 @@ const VM_SNAPSHOTTED: u32 = 10;
 const VM_OUTPUT: u32 = 16;
 const GUEST_EXEC: u32 = 18;
 const STREAM_READY: u32 = 19;
+
+/// What the daemon says it understands, by the names in `fabric-node/src/capabilities.rs`.
+pub const CAPABILITIES: [&str; 3] = ["process_state", "vm_signal", "exec_root"];
+
+/// Where the guest agent mounts the directory that `VmBootInteractive` shares, from `fabric-guest-init/src/pid1.rs`.
+const SHARED: &str = "/workspace";
 
 pub const VM_ID: &str = "0a0b0c0d0e0f00010203040506070809";
 
@@ -160,6 +168,8 @@ pub enum Guest {
     Stay,
     /// Run a `VmShell` that names each signal it gets on standard output, and ends only with `SIGKILL`.
     Trap,
+    /// Run a `VmShell` that ends with 0 if this file has this content, with 1 if it has another, and with 2 if there is no such file in the root the command was given.
+    Holds { path: String, content: String },
     /// Choose by the arguments of a `VmShell`.
     Choose(fn(&[String]) -> Guest),
 }
@@ -178,8 +188,8 @@ struct Daemon {
     commands: Mutex<BTreeMap<Vec<u8>, mpsc::UnboundedSender<i128>>>,
     /// How many signals to refuse as a guest does that has not started the command yet.
     refuse_signals: Mutex<u32>,
-    /// Whether this is a daemon from before `VmSignal`.
-    older: Mutex<bool>,
+    /// The capabilities it reports, or none if it is older than the list.
+    capabilities: Mutex<Option<Vec<&'static str>>>,
 }
 
 pub struct FakeFabricd {
@@ -201,7 +211,7 @@ impl FakeFabricd {
             boot_initrds: Mutex::default(),
             commands: Mutex::default(),
             refuse_signals: Mutex::default(),
-            older: Mutex::default(),
+            capabilities: Mutex::new(Some(CAPABILITIES.to_vec())),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -247,11 +257,9 @@ impl FakeFabricd {
         self.daemon.boot_initrds.lock().expect("initrds").clone()
     }
 
-    /// The `VmSignal` requests for the microVM that is here.
+    /// The `VmSignal` requests.
     pub fn signals(&self) -> Vec<Request> {
-        let mut signals = self.requests(VM_SIGNAL);
-        signals.retain(|signal| signal.field(0) == &text(VM_ID));
-        signals
+        self.requests(VM_SIGNAL)
     }
 
     /// Refuse the next `count` signals although their command runs.
@@ -259,9 +267,9 @@ impl FakeFabricd {
         *self.daemon.refuse_signals.lock().expect("refuse_signals") = count;
     }
 
-    /// Answer as a daemon from before `VmSignal` does.
-    pub fn become_older(&self) {
-        *self.daemon.older.lock().expect("older") = true;
+    /// Report these capabilities, or no list at all as a daemon does that is older than it.
+    pub fn report(&self, capabilities: Option<Vec<&'static str>>) {
+        *self.daemon.capabilities.lock().expect("capabilities") = capabilities;
     }
 
     /// Whether to answer `VmStop` with an error and leave the microVM running.
@@ -349,6 +357,19 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
             .expect("request log")
             .push(request.clone());
         match op {
+            STATUS => {
+                let capabilities = daemon.capabilities.lock().expect("capabilities").clone();
+                let reply = variant(STATUS_REPLY, 1, |e| {
+                    e.map(if capabilities.is_some() { 3 } else { 2 })
+                        .expect("vec");
+                    e.u8(1).expect("vec").str("example-host").expect("vec");
+                    e.u8(14).expect("vec").array(0).expect("vec");
+                    if let Some(names) = &capabilities {
+                        e.u8(17).expect("vec").encode(names).expect("vec");
+                    }
+                });
+                write_frame(&mut stream, &reply).await;
+            }
             VM_BOOT | VM_BOOT_INTERACTIVE => {
                 if op == VM_BOOT {
                     let Value::Text(initrd) = request.field(1) else {
@@ -429,6 +450,21 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                     Guest::Choose(choose) => choose(&command(request.field(1))),
                     guest => guest.clone(),
                 };
+                let guest = match guest {
+                    Guest::Holds { path, content } => {
+                        let found = file_in_guest(&daemon, request.field(9), &path);
+                        Guest::Print {
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            exit_code: match found {
+                                Some(found) if found == content.as_bytes() => 0,
+                                Some(_) => 1,
+                                None => 2,
+                            },
+                        }
+                    }
+                    guest => guest,
+                };
                 let Value::Bytes(id) = request.field(7).clone() else {
                     panic!("a shell without an id cannot be signalled: {request:?}");
                 };
@@ -446,11 +482,6 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                 daemon.commands.lock().expect("commands").remove(&id);
                 return;
             }
-            VM_SIGNAL if *daemon.older.lock().expect("older") => {
-                // It cannot decode the request, and gives the connection up.
-                let reply = error("decode control request: unknown enum variant 36");
-                return write_frame(&mut stream, &reply).await;
-            }
             VM_SIGNAL => {
                 let reply = match signal(&daemon, &request) {
                     Ok(()) => variant(ACK, 0, |_| {}),
@@ -460,6 +491,52 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
             }
             other => write_frame(&mut stream, &error(&format!("no request {other} here"))).await,
         }
+    }
+}
+
+/// What a command sees at the absolute `path` when its request names this `root`: a file of the initramfs without one, and one of the shared directory below it.
+fn file_in_guest(daemon: &Daemon, root: &Value, path: &str) -> Option<Vec<u8>> {
+    let boot = {
+        let requests = daemon.requests.lock().expect("request log");
+        let boot = requests.iter().rev().find(|r| r.op == VM_BOOT_INTERACTIVE);
+        boot.expect("a running microVM").clone()
+    };
+    let path = path.strip_prefix('/').expect("an absolute path");
+    match (root, boot.field(1), boot.field(6)) {
+        (Value::Null, Value::Text(initrd), _) => {
+            file_in_cpio(&std::fs::read(initrd).expect("initramfs"), path)
+        }
+        (Value::Text(root), _, Value::Text(shared)) => {
+            let below = Path::new(root)
+                .strip_prefix(SHARED)
+                .expect("a root in the shared directory");
+            let root = Path::new(shared).join(below);
+            assert!(root.is_dir(), "the guest refuses the root {root:?}");
+            std::fs::read(root.join(path)).ok()
+        }
+        other => panic!("no root for a command in {other:?}"),
+    }
+}
+
+/// The content of the file `path` of a `newc` archive.
+fn file_in_cpio(mut archive: &[u8], path: &str) -> Option<Vec<u8>> {
+    const HEADER: usize = 110;
+    loop {
+        let field = |index: usize| {
+            let digits = &archive[6 + 8 * index..][..8];
+            let digits = std::str::from_utf8(digits).expect("hexadecimal");
+            usize::from_str_radix(digits, 16).expect("hexadecimal")
+        };
+        let (size, name_size) = (field(6), field(11));
+        let name = &archive[HEADER..HEADER + name_size - 1];
+        let start = (HEADER + name_size).next_multiple_of(4);
+        if name == path.as_bytes() {
+            return Some(archive[start..start + size].to_vec());
+        }
+        if name == b"TRAILER!!!" {
+            return None;
+        }
+        archive = &archive[(start + size).next_multiple_of(4)..];
     }
 }
 
@@ -562,7 +639,7 @@ async fn shell(mut stream: UnixStream, guest: Guest, mut signals: mpsc::Unbounde
                 write_frame(&mut stream, &shell_bytes(1, line.as_bytes())).await;
             }
         }
-        Guest::Exec { .. } | Guest::Refuse(_) | Guest::Choose(_) => {
+        Guest::Exec { .. } | Guest::Refuse(_) | Guest::Holds { .. } | Guest::Choose(_) => {
             unreachable!("handled before the stream starts")
         }
     }

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, Wait,
-    SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL, VM_SNAPSHOT, VM_STOP,
-    VM_WAIT,
+    CAPABILITIES, SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL,
+    VM_SNAPSHOT, VM_STOP, VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
@@ -544,14 +544,25 @@ async fn state_no_process_can_have_is_refused_before_it_is_sent() {
 #[tokio::test]
 async fn a_daemon_that_ignores_process_state_gets_no_pod() {
     let host = host(Guest::Stay).await;
-    host.fabricd.become_older();
     let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
-    let err = host
-        .runtime
-        .create_pod_microvm("pod-1", &image)
-        .await
-        .expect_err("too old");
-    assert!(matches!(err, FabricError::Unsupported(_)), "{err}");
+    let mut reports = vec![(None, CAPABILITIES[0])];
+    for missing in CAPABILITIES {
+        let mut others = CAPABILITIES.to_vec();
+        others.retain(|name| *name != missing);
+        reports.push((Some(others), missing));
+    }
+    for (report, missing) in reports {
+        host.fabricd.report(report);
+        let err = host
+            .runtime
+            .create_pod_microvm("pod-1", &image)
+            .await
+            .expect_err("too old");
+        assert!(
+            matches!(&err, FabricError::Unsupported(why) if why.contains(missing)),
+            "{err}"
+        );
+    }
     assert!(host.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
     assert_eq!(work_files(&host), 0);
 }
