@@ -9,6 +9,8 @@
 //!   `FabricCsiPlugin` (`vol/k8s/<replica_id>`), `FabricCniPlugin`, and `K8sPodMicroVmBridge` (`1 Pod = 1 microVM`)
 
 #[cfg(unix)]
+pub mod containerd;
+#[cfg(unix)]
 pub mod docker_sock;
 #[cfg(unix)]
 pub mod fabricd_runtime;
@@ -21,8 +23,6 @@ pub mod macos_docker;
 pub mod oci_registry;
 pub mod shim_v2;
 pub mod stack_bundle;
-#[cfg(unix)]
-pub mod ttrpc_shim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -49,7 +49,7 @@ pub use fabricd_runtime::{
 pub use guest_exec::{
     ExecEvent, ExecEvents, ExecInput, ExecOutput, ExecProcess, ExecSession, TerminalSize,
 };
-pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput};
+pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 pub use k8s_adapters::{
     CniPodNetwork, CsiVolumeAttachment, FabricCniPlugin, FabricCsiPlugin, FabricDaemonSetAdapter,
     FabricDrainAction, FabricVirtualKubelet, K8sNodeTopologyLabels, K8sPodMicroVmBridge,
@@ -73,11 +73,6 @@ pub use shim_v2::{
     ShimAdapterError, ShimContainerRecord,
 };
 pub use stack_bundle::{OciStackBundleSpec, OciStackNodeBundle, STACK_BUNDLE_MEDIA_TYPE};
-#[cfg(unix)]
-pub use ttrpc_shim::{
-    TtrpcTaskClient, TtrpcTaskRequest, TtrpcTaskResponse, TtrpcTaskServer, TTRPC_MSG_REQUEST,
-    TTRPC_MSG_RESPONSE,
-};
 
 /// Crate revision aligned with Milestone M11 (B5 live OCI, docker.sock, ttrpc, & K8s).
 pub const CONTRACT_REVISION: &str = "m11-ocishim-b5";
