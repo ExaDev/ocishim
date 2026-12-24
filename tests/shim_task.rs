@@ -5,7 +5,7 @@
 mod common;
 
 use common::task::{
-    connect, exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, ShimServer, PATIENCE,
+    exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, ShimServer, PATIENCE,
 };
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value,
