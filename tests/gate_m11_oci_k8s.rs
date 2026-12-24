@@ -289,8 +289,8 @@ async fn gate_m11_2_macos_docker_host_core_vz_rosetta_and_linux_offload() {
 
     let linux_x86_peer = RemoteFleetPeer {
         host_id: HostId([0x86; 32]),
-        peer_name: "i5-x86-kvm".into(),
-        rpc_addr: "10.0.0.5:7443".into(),
+        peer_name: "linux-amd64-peer".into(),
+        rpc_addr: "192.0.2.5:7443".into(),
         arch: "amd64".into(),
         confidential_tee: true,
     };
@@ -330,7 +330,7 @@ async fn gate_m11_2_macos_docker_host_core_vz_rosetta_and_linux_offload() {
             confidential_tee,
             ..
         } => {
-            assert_eq!(peer_name, "i5-x86-kvm");
+            assert_eq!(peer_name, "linux-amd64-peer");
             assert!(confidential_tee);
         }
         other => panic!("expected confidential offload to Linux TEE, got {other:?}"),
@@ -376,7 +376,7 @@ async fn gate_m11_2_macos_docker_host_core_vz_rosetta_and_linux_offload() {
         DockerExecutionRoute::RemoteLinuxFleetOffload {
             ref peer_name,
             ..
-        } if peer_name == "i5-x86-kvm"
+        } if peer_name == "linux-amd64-peer"
     ));
 }
 
@@ -415,9 +415,9 @@ async fn gate_m11_3_k8s_binaries_cni_csi_vk_helm_and_pod_wan_migration() {
             "--pod-id",
             "pod-k8s-wan-01",
             "--src-host",
-            "spark-arm64",
+            "example-host-a",
             "--dst-host",
-            "i5-x86",
+            "example-host-b",
         ])
         .output()
         .expect("run fabric-csi");
