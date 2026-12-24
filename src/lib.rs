@@ -8,7 +8,9 @@
 //!   `k8s.* <-> fabric.*` OTel, `FaultDomainTuple`), `FabricVirtualKubelet` (`fabric-vk`),
 //!   `FabricCsiPlugin` (`vol/k8s/<replica_id>`), `FabricCniPlugin`, and `K8sPodMicroVmBridge` (`1 Pod = 1 microVM`)
 
+#[cfg(unix)]
 pub mod docker_sock;
+#[cfg(unix)]
 pub mod fabricd_runtime;
 pub mod initramfs;
 pub mod k8s_adapters;
@@ -16,6 +18,7 @@ pub mod k8s_manifests;
 pub mod macos_docker;
 pub mod oci_registry;
 pub mod shim_v2;
+#[cfg(unix)]
 pub mod ttrpc_shim;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,10 +33,12 @@ use fabric_traits::{
     RuntimeHandle,
 };
 
+#[cfg(unix)]
 pub use docker_sock::{
     DockerBuildBody, DockerBuildResponse, DockerCommitResponse, DockerContainerSummary,
     DockerCreateBody, DockerCreateResponse, DockerHostConfig, DockerSockServer, DockerUnixClient,
 };
+#[cfg(unix)]
 pub use fabricd_runtime::{
     DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, LiveContainerRunner, RunCommandSpec,
 };
@@ -60,6 +65,7 @@ pub use shim_v2::{
     captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
     ShimAdapterError, ShimContainerRecord,
 };
+#[cfg(unix)]
 pub use ttrpc_shim::{
     TtrpcTaskClient, TtrpcTaskRequest, TtrpcTaskResponse, TtrpcTaskServer, TTRPC_MSG_REQUEST,
     TTRPC_MSG_RESPONSE,

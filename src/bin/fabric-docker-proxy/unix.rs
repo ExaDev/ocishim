@@ -1,7 +1,4 @@
-#![forbid(unsafe_code)]
-//! `fabric-docker-proxy`: drop-in `/var/run/docker.sock` (Linux) & `~/.fabric/docker.sock` (macOS)
-//! backed by `fabricd` (`core.kvm` / `core.vz` microVMs) — zero nested `dockerd` and zero
-//! `InMemoryContainerRuntime`.
+//! Command line and server for Unix hosts.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,7 +60,7 @@ enum Cmd {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
+pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::PrintEnv { socket } => {
