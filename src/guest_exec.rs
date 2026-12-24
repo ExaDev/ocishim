@@ -17,7 +17,10 @@ const STDIN_CHUNK_BYTES: usize = 64 * 1024;
 pub struct GuestCommand {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Where it starts, inside `root`.
     pub cwd: String,
+    /// The directory of the guest that it has as its root, or that of the guest itself.
+    pub root: Option<String>,
     /// Its user, groups, umask, signal state, limits and dropped capabilities.
     pub process: ProcessAttributes,
 }

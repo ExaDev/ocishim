@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::proto::Status;
+use super::share::guest_root;
 use super::ttrpc::Code;
 use crate::guest_exec::{GuestCommand, TerminalSize, DEFAULT_TERMINAL};
 
@@ -263,7 +264,11 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     // A container that lists no capabilities has none.
     let none = dropped(&Capabilities::default());
     let process = config.process.ok_or_else(|| missing("process"))?;
-    let (command, mut not_applied) = command(process, none)?;
+    let guest_root = match &place {
+        Place::Alone | Place::Sandbox => None,
+        Place::Pod { .. } => Some(guest_root(id)),
+    };
+    let (command, mut not_applied) = command(process, none, guest_root)?;
 
     if let Some(mount) = config.mounts.iter().find(|mount| {
         mount.options.iter().any(|o| o == "bind" || o == "rbind")
@@ -331,7 +336,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     })
 }
 
-/// Read and check the `Process` JSON of an exec in a container that runs `container`, whose capabilities it has if it lists none. The second value is what does not apply, as [`Container::not_applied`].
+/// Read and check the `Process` JSON of an exec in a container that runs `container`, whose root it has, and whose capabilities if it lists none. The second value is what does not apply, as [`Container::not_applied`].
 pub fn exec_command(process: &[u8], container: &Command) -> Result<(Command, Vec<String>), Status> {
     let process = serde_json::from_slice(process).map_err(|e| {
         Status::new(
@@ -339,7 +344,11 @@ pub fn exec_command(process: &[u8], container: &Command) -> Result<(Command, Vec
             format!("the exec's process spec: {e}"),
         )
     })?;
-    command(process, container.guest.process.dropped_caps)
+    command(
+        process,
+        container.guest.process.dropped_caps,
+        container.guest.root.clone(),
+    )
 }
 
 /// The mask of `names`. Names this version of Linux does not have are left out.
@@ -381,6 +390,7 @@ fn limit(limit: &Rlimit) -> Result<ResourceLimit, Status> {
 fn command(
     process: Process,
     without_list: DroppedCapabilities,
+    root: Option<String>,
 ) -> Result<(Command, Vec<String>), Status> {
     let argv = process
         .args
@@ -455,6 +465,7 @@ fn command(
                 argv,
                 env,
                 cwd: process.cwd,
+                root,
                 process: attributes,
             },
             terminal,
@@ -533,6 +544,7 @@ mod tests {
                         ("EQUALS".into(), "a=b".into())
                     ],
                     cwd: "/srv".into(),
+                    root: None,
                     process: ProcessAttributes {
                         groups: vec![0, 10],
                         rlimits: vec![ResourceLimit {
