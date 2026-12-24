@@ -1,5 +1,5 @@
 //! Real Tier-C [`ContainerRuntime`] backed by `fabricd`'s local Unix control socket
-//! (`DaemonControlReq::VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
+//! (`DaemonControlReq::Status`, `VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
 //! `VmSnapshot`, `VmStop`, `VmSignal`).
 //!
 //! Preserves Tier C isolation: encodes/decodes the exact `minicbor` wire contract of
@@ -36,6 +36,8 @@ use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Encode)]
 enum WireReq {
+    #[n(0)]
+    Status,
     #[n(7)]
     VmBoot {
         #[n(0)]
@@ -128,6 +130,8 @@ enum WireReq {
         exec_id: GuestExecId,
         #[n(8)]
         process: ProcessAttributes,
+        #[n(9)]
+        root: Option<String>,
     },
     #[n(36)]
     VmSignal {
@@ -142,8 +146,17 @@ enum WireReq {
     },
 }
 
-/// How `fabricd` begins its answer to a request it has no variant for.
-const UNKNOWN_REQUEST: &str = "decode control request:";
+/// The names of what this runtime sends that an older `fabricd` would skip: the state of a process, `VmSignal` with the ids it takes, and the root of a command.
+const NEEDED: [&str; 3] = ["process_state", "vm_signal", "exec_root"];
+
+/// The part of `fabric_node::daemon::DaemonStatusReport` this runtime reads.
+#[derive(Debug, Clone, Decode)]
+#[cbor(map)]
+struct StatusWire {
+    /// Absent from a daemon older than the list.
+    #[n(17)]
+    capabilities: Option<Vec<String>>,
+}
 
 /// Wire mirror of `fabric_node::daemon::DaemonVmInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode)]
@@ -168,6 +181,8 @@ pub struct DaemonVmInfoWire {
 /// Subset of `fabric_node::daemon::DaemonControlResp` matching its exact CBOR variant indices.
 #[derive(Debug, Clone, Decode)]
 enum WireResp {
+    #[n(0)]
+    Status(#[n(0)] StatusWire),
     #[n(6)]
     Ack,
     #[n(7)]
@@ -602,6 +617,7 @@ impl FabricDaemonRuntime {
             env: command.env,
             exec_id: GuestExecId(exec_id),
             process: command.process,
+            root: command.root,
         };
         let mut stream = self.connect().await?;
         write_frame(&mut stream, &request).await?;
@@ -643,27 +659,24 @@ impl FabricDaemonRuntime {
         }
     }
 
-    /// Fail with `Unsupported` if `fabricd` is older than the process state on `VmExec` and `VmShell`, which it would skip and run every command as root.
-    ///
-    /// `VmSignal` was added together with that state. A signal for a microVM that does not exist changes nothing, and is refused either way.
-    async fn require_process_state(&self) -> FabricResult<()> {
-        let request = WireReq::VmSignal {
-            vm_id_hex: "0".repeat(32),
-            exec_id: GuestExecId([0; 16]),
-            signal: 1,
-            all: false,
-        };
-        match self.rpc(&request).await? {
-            WireResp::Error { message } if message.starts_with(UNKNOWN_REQUEST) => {
-                Err(FabricError::Unsupported(
-                    "this fabricd is too old to apply the user, limits and signals of a process"
-                        .into(),
-                ))
+    /// Fail with `Unsupported` unless `fabricd` reports everything in [`NEEDED`]. It skips a field it does not know, and would run a command as root or in another container's files.
+    async fn require_capabilities(&self) -> FabricResult<()> {
+        let known = match self.rpc(&WireReq::Status).await? {
+            WireResp::Status(status) => status.capabilities.unwrap_or_default(),
+            WireResp::Error { message } => {
+                return Err(FabricError::Transport(format!("fabricd Status: {message}")))
             }
-            WireResp::Error { .. } => Ok(()),
-            other => Err(FabricError::InvalidState(format!(
-                "unexpected VmSignal response: {other:?}"
+            other => {
+                return Err(FabricError::InvalidState(format!(
+                    "unexpected Status response: {other:?}"
+                )))
+            }
+        };
+        match NEEDED.iter().find(|name| !known.iter().any(|k| k == *name)) {
+            Some(name) => Err(FabricError::Unsupported(format!(
+                "this fabricd does not report the capability '{name}'"
             ))),
+            None => Ok(()),
         }
     }
 
@@ -754,7 +767,7 @@ impl FabricDaemonRuntime {
         initrd: &[u8],
         shared: Option<&Path>,
     ) -> FabricResult<LiveVm> {
-        self.require_process_state().await?;
+        self.require_capabilities().await?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
         let booted = self
             .rpc(&WireReq::VmBootInteractive {
@@ -933,6 +946,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
             process: spec.process_attributes(),
             argv: spec.argv,
             cwd: spec.cwd,
+            root: None,
         };
         let (exec_id, process) = match route {
             ExecRoute::Collect => {

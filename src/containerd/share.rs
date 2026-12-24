@@ -7,12 +7,20 @@ use super::proto::Status;
 use super::ttrpc::Code;
 use crate::initramfs::Rootfs;
 
+/// Where the guest agent mounts the directory.
+const GUEST_DIR: &str = "/workspace";
+
 /// A directory with one subdirectory for each container of a pod, named after it.
 #[derive(Debug)]
 pub struct Share {
     dir: PathBuf,
     /// Where containerd keeps what belongs to the sandbox on disk. The bundle itself is usually in memory.
     work: PathBuf,
+}
+
+/// Where the files of `container` are in the guest.
+pub fn guest_root(container: &str) -> String {
+    format!("{GUEST_DIR}/{container}")
 }
 
 impl Share {
