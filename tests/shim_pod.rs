@@ -21,7 +21,7 @@ fn ctx() -> Context {
     with_duration(PATIENCE)
 }
 
-/// `print` writes its arguments and ends, `trap` survives signals, and anything else stays until it is ended.
+/// `print` writes its arguments and ends, `holds` compares a file it sees with its arguments, `trap` survives signals, and anything else stays until it is ended.
 fn guests(args: &[String]) -> Guest {
     match args.first().map(String::as_str) {
         Some("print") => Guest::Print {
@@ -30,6 +30,10 @@ fn guests(args: &[String]) -> Guest {
             exit_code: 7,
         },
         Some("trap") => Guest::Trap,
+        Some("holds") => Guest::Holds {
+            path: args[1].clone(),
+            content: args[2].clone(),
+        },
         _ => Guest::Stay,
     }
 }
@@ -58,7 +62,9 @@ impl Pod {
 
     fn bundle(&self, id: &str, args: &[&str]) -> Bundle {
         let bundle = Bundle::named(self.dir.path(), id);
-        std::fs::write(bundle.path.join("rootfs/own"), id).expect("a file of its own");
+        for name in ["own".to_string(), format!("only-{id}")] {
+            std::fs::write(bundle.path.join("rootfs").join(name), id).expect("a file of its own");
+        }
         bundle.join_pod("pod", args);
         bundle
     }
@@ -96,11 +102,11 @@ impl Pod {
         assert_eq!(self.event().await, format!("/tasks/start {id}"));
     }
 
-    async fn exec(&mut self, id: &str, exec_id: &str) {
+    async fn exec(&mut self, id: &str, exec_id: &str, args: &[&str]) {
         let request = api::ExecProcessRequest {
             id: id.into(),
             exec_id: exec_id.into(),
-            spec: MessageField::some(exec_spec(&["serve"])),
+            spec: MessageField::some(exec_spec(args)),
             ..Default::default()
         };
         self.shim.client.exec(ctx(), &request).await.expect("exec");
@@ -217,6 +223,34 @@ async fn the_containers_of_a_pod_share_its_microvm() {
     assert_eq!(std::fs::read_to_string(snapshot).expect("snapshot"), "web");
 }
 
+/// The exit codes are those of [`Guest::Holds`]. The sandbox sees its own image, which shows that what the container does not see is there.
+#[tokio::test]
+async fn a_container_of_a_pod_runs_in_its_own_image() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve"]).await;
+    let [sandbox, web] = pod.shells().try_into().expect("two processes");
+    assert_eq!(sandbox.field(9), &Value::Null);
+    assert_eq!(web.field(9), &text("/workspace/web"));
+
+    let seen = [
+        ("pod", "/own", "pod", 0),
+        ("pod", "/only-pod", "pod", 0),
+        ("pod", "/only-web", "web", 2),
+        ("web", "/own", "web", 0),
+        ("web", "/only-web", "web", 0),
+        ("web", "/only-pod", "pod", 2),
+    ];
+    for (number, (id, path, content, code)) in seen.into_iter().enumerate() {
+        let exec_id = format!("exec-{number}");
+        pod.exec(id, &exec_id, &["holds", path, content]).await;
+        let expected = format!("/tasks/exit {id} {exec_id} {code}");
+        assert_eq!(pod.event().await, expected, "{path} in {id}");
+    }
+    // The first process of a container too, and not only its execs.
+    pod.run("job", &["holds", "/only-job", "job"]).await;
+    assert_eq!(pod.event().await, "/tasks/exit job job 0");
+}
+
 #[tokio::test]
 async fn each_container_of_a_pod_has_its_own_process_state() {
     let pod = Pod::running().await;
@@ -252,7 +286,7 @@ async fn a_killed_container_leaves_its_pod_running() {
     let mut pod = Pod::running().await;
     pod.run("web", &["trap"]).await;
     pod.run("db", &["serve"]).await;
-    pod.exec("web", "side").await;
+    pod.exec("web", "side", &["serve"]).await;
     pod.kill("web", 9).await.expect("kill");
     assert_eq!(pod.event().await, "/tasks/exit web side 137");
     assert_eq!(pod.event().await, "/tasks/exit web web 137");
