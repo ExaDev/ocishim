@@ -1,6 +1,6 @@
-//! Processes the `fabricd` runtime starts inside a running pod: what the guest agent can honour, and the stream of a process that is still running.
+//! Processes the `fabricd` runtime starts inside a running pod: how one is asked for, and the stream of a process that is still running.
 
-use fabric_schema::exec::{SelfSyscallState, StdioMode};
+use fabric_schema::exec::{ProcessAttributes, StdioMode};
 use fabric_schema::guest_rpc::{ShellFrame, MAX_GUEST_RPC_FRAME_LEN};
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{ExecSpec, FabricError, FabricResult};
@@ -9,10 +9,37 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 
-use crate::shim_v2::captured_process_state;
-
 /// Standard input is sent in frames of this size, well inside the frame limit of the control socket and the guest agent.
 const STDIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A command to run in a pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestCommand {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    /// Its user, groups, umask, signal state, limits and dropped capabilities.
+    pub process: ProcessAttributes,
+}
+
+impl GuestCommand {
+    /// Check for what the guest would refuse, or take for something else.
+    pub(crate) fn validate(&self) -> FabricResult<()> {
+        if self.argv.is_empty() {
+            return Err(FabricError::InvalidState("exec has no command".into()));
+        }
+        if let Some((name, _)) = self
+            .env
+            .iter()
+            .find(|(name, _)| name.is_empty() || name.contains('='))
+        {
+            return Err(FabricError::InvalidState(format!(
+                "'{name}' is not an environment variable name"
+            )));
+        }
+        Ok(self.process.validate()?)
+    }
+}
 
 /// What a process that has ended left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,32 +152,10 @@ pub struct TerminalSize {
     pub cols: u16,
 }
 
-/// Choose the control request for `spec`, refusing what the guest agent has no way to reproduce.
+/// Choose the control request for `spec`, refusing one that contradicts itself.
 ///
-/// The agent starts every process as root with the umask, groups, signal state, limits and capabilities of its own init. The foreground process group describes the caller's terminal, not the guest's, and is not compared.
+/// The foreground process group describes the caller's terminal, not the guest's, and is not looked at.
 pub(crate) fn route(spec: &ExecSpec) -> FabricResult<ExecRoute> {
-    if spec.argv.is_empty() {
-        return Err(FabricError::InvalidState("exec has no command".into()));
-    }
-    if (spec.uid, spec.gid) != (0, 0) {
-        return Err(FabricError::Unsupported(format!(
-            "the guest agent runs processes as root, not as {}:{}",
-            spec.uid, spec.gid
-        )));
-    }
-    let agent_state = SelfSyscallState {
-        foreground_pgid: spec.state.foreground_pgid,
-        stdin: spec.state.stdin,
-        stdout: spec.state.stdout,
-        stderr: spec.state.stderr,
-        ..captured_process_state()
-    };
-    if spec.state != agent_state {
-        return Err(FabricError::Unsupported(
-            "the guest agent cannot set a umask, groups, signal state, limits or capabilities"
-                .into(),
-        ));
-    }
     match (spec.pty, spec.state.stdin) {
         (true, StdioMode::Tty { rows, cols }) => {
             Ok(ExecRoute::Stream(Some(TerminalSize { rows, cols })))
@@ -206,35 +211,6 @@ fn baggage_value(value: &str) -> String {
         }
     }
     out
-}
-
-/// `argv` run by the image's `env`, which sets `vars` first.
-///
-/// `VmShell` has no environment field. The variables are therefore visible in the guest's process list until `env` has replaced itself with the command, and an image without `env` cannot run a streamed command that has any.
-pub(crate) fn with_environment(
-    argv: Vec<String>,
-    vars: &[(String, String)],
-) -> FabricResult<Vec<String>> {
-    if vars.is_empty() {
-        return Ok(argv);
-    }
-    if argv.first().is_some_and(|program| program.contains('=')) {
-        return Err(FabricError::Unsupported(
-            "a streamed command whose program name contains '=' cannot be given an environment"
-                .into(),
-        ));
-    }
-    let mut wrapped = vec!["env".to_string(), "--".to_string()];
-    for (name, value) in vars {
-        if name.is_empty() || name.contains('=') {
-            return Err(FabricError::InvalidState(format!(
-                "'{name}' is not an environment variable name"
-            )));
-        }
-        wrapped.push(format!("{name}={value}"));
-    }
-    wrapped.extend(argv);
-    Ok(wrapped)
 }
 
 /// Write one length-prefixed CBOR message, the framing of the control socket and of the stream it turns into.

@@ -47,7 +47,8 @@ pub use fabricd_runtime::{
 };
 #[cfg(unix)]
 pub use guest_exec::{
-    ExecEvent, ExecEvents, ExecInput, ExecOutput, ExecProcess, ExecSession, TerminalSize,
+    ExecEvent, ExecEvents, ExecInput, ExecOutput, ExecProcess, ExecSession, GuestCommand,
+    TerminalSize,
 };
 pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 pub use k8s_adapters::{
