@@ -322,6 +322,61 @@ impl Rootfs {
         Ok(Self(tree))
     }
 
+    /// Write the tree to `dir`, a directory that must not exist yet, with the owner and mode of each file.
+    ///
+    /// Giving a file to another user needs the rights of root.
+    #[cfg(unix)]
+    pub fn write_to(&self, dir: &std::path::Path) -> FabricResult<()> {
+        use std::ffi::OsStr;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{lchown, symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let failed = |path: &std::path::Path, e: std::io::Error| {
+            FabricError::Transport(format!("write '{}': {e}", path.display()))
+        };
+        let set_mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| failed(path, e))
+        };
+        // Closed to everyone else until the files have their own modes.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| failed(dir, e))?;
+        let Self(tree) = self;
+        for (name, entry) in tree {
+            // A path through a symbolic link of the image could lead out of `dir`.
+            if let Some((parent, _)) = name.rsplit_once('/') {
+                if !matches!(tree.get(parent), Some(parent) if matches!(parent.node, FsNode::Dir)) {
+                    return Err(FabricError::InvalidState(format!(
+                        "'{name}' is not in a directory"
+                    )));
+                }
+            }
+            let path = dir.join(name);
+            match &entry.node {
+                FsNode::Dir => std::fs::create_dir(&path),
+                FsNode::File(data) => {
+                    std::fs::File::create_new(&path).and_then(|mut file| file.write_all(data))
+                }
+                FsNode::Symlink(target) => symlink(OsStr::from_bytes(target), &path),
+            }
+            .map_err(|e| failed(&path, e))?;
+            let made = std::fs::symlink_metadata(&path).map_err(|e| failed(&path, e))?;
+            if (made.uid(), made.gid()) != (entry.uid, entry.gid) {
+                lchown(&path, Some(entry.uid), Some(entry.gid)).map_err(|e| failed(&path, e))?;
+            }
+        }
+        // After the owners, since a change of owner clears the set-user-ID bit, and from the inside out, since a mode can close a directory.
+        for (name, entry) in tree.iter().rev() {
+            if !matches!(entry.node, FsNode::Symlink(_)) {
+                set_mode(&dir.join(name), entry.mode)?;
+            }
+        }
+        set_mode(dir, 0o755)
+    }
+
     /// Build a deterministic `cpio` `newc` initramfs image, embedding `guest_init_bin` at `/init` and any `run_spec` at [`GUEST_RUN_SPEC_PATH`].
     pub fn into_initramfs(
         self,
@@ -587,6 +642,56 @@ mod tests {
             .unwrap();
         let refused = Rootfs::from_layers(&[layer.into_inner().unwrap()]);
         assert!(matches!(refused, Err(FabricError::InvalidState(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_written_to_a_directory_reads_back_the_same() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootfs");
+        std::fs::create_dir_all(root.join("closed/inner")).unwrap();
+        std::fs::write(root.join("closed/inner/tool"), b"tool").unwrap();
+        symlink("/etc/hostname", root.join("closed/outside")).unwrap();
+        for (path, mode) in [
+            ("closed/inner/tool", 0o4755),
+            ("closed/inner", 0o555),
+            ("closed", 0o700),
+        ] {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join(path), permissions).unwrap();
+        }
+        let copy = dir.path().join("copy");
+        let tree = Rootfs::from_dir(&root).unwrap();
+        tree.write_to(&copy).unwrap();
+        let read = Rootfs::from_dir(&copy).unwrap();
+        assert_eq!(
+            read.into_initramfs(b"init", None).unwrap(),
+            tree.clone().into_initramfs(b"init", None).unwrap()
+        );
+        assert!(tree.write_to(&copy).is_err(), "the directory exists");
+        for root in [&root, &copy] {
+            // Only root could remove what is in it otherwise.
+            let permissions = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(root.join("closed/inner"), permissions).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_file_is_written_through_a_link_of_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link = outside.to_str().unwrap();
+        let layer = make_tar_gz(&[
+            ("way", EntryType::Symlink, 0o777, &[], Some(link)),
+            ("way/out", EntryType::Regular, 0o644, b"out", None),
+        ]);
+        let tree = Rootfs::from_layers(&[layer]).unwrap();
+        assert!(tree.write_to(&dir.path().join("copy")).is_err());
+        assert!(!outside.join("out").exists());
     }
 
     #[test]
