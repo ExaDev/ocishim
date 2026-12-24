@@ -1,6 +1,6 @@
 //! Real Tier-C [`ContainerRuntime`] backed by `fabricd`'s local Unix control socket
 //! (`DaemonControlReq::VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
-//! `VmSnapshot`, `VmStop`).
+//! `VmSnapshot`, `VmStop`, `VmSignal`).
 //!
 //! Preserves Tier C isolation: encodes/decodes the exact `minicbor` wire contract of
 //! `fabric-node::daemon` over `tokio::net::UnixStream` without depending on `fabric-node` or
@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use fabric_schema::exec::ProcessAttributes;
+use fabric_schema::guest_rpc::GuestExecId;
 use fabric_schema::identity::{derive_entity_id, derive_wg_vip, FabricId, HostId};
 use fabric_schema::lease::{Digest32, StackReleaseSpec};
 use fabric_schema::runtime::{ArtifactRoot, GuestRunSpec, RuntimeId};
@@ -24,8 +26,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::guest_exec::{
-    environment, read_frame, route, with_environment, write_frame, ExecOutput, ExecProcess,
-    ExecRoute, ExecSession, TerminalSize,
+    environment, read_frame, route, write_frame, ExecOutput, ExecProcess, ExecRoute, ExecSession,
+    GuestCommand, TerminalSize,
 };
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
@@ -101,6 +103,10 @@ enum WireReq {
         env: Vec<(String, String)>,
         #[cbor(n(4), with = "minicbor::bytes")]
         stdin: Vec<u8>,
+        #[n(5)]
+        exec_id: GuestExecId,
+        #[n(6)]
+        process: ProcessAttributes,
     },
     #[n(19)]
     VmShell {
@@ -116,8 +122,28 @@ enum WireReq {
         rows: Option<u16>,
         #[n(5)]
         cols: Option<u16>,
+        #[n(6)]
+        env: Vec<(String, String)>,
+        #[n(7)]
+        exec_id: GuestExecId,
+        #[n(8)]
+        process: ProcessAttributes,
+    },
+    #[n(36)]
+    VmSignal {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        exec_id: GuestExecId,
+        #[n(2)]
+        signal: u32,
+        #[n(3)]
+        all: bool,
     },
 }
+
+/// How `fabricd` begins its answer to a request it has no variant for.
+const UNKNOWN_REQUEST: &str = "decode control request:";
 
 /// Wire mirror of `fabric_node::daemon::DaemonVmInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode)]
@@ -554,32 +580,86 @@ impl FabricDaemonRuntime {
         Some(process)
     }
 
-    /// Start a process whose input and output are streamed, on a terminal when `terminal` is given.
+    /// Start a process whose input and output are streamed, on a terminal when `terminal` is given. The id returned with its stream is what [`Self::signal_exec`] takes.
     pub async fn open_shell(
         &self,
         pod_id: &str,
-        argv: Vec<String>,
-        env: &[(String, String)],
-        cwd: String,
+        command: GuestCommand,
         terminal: Option<TerminalSize>,
-    ) -> FabricResult<ExecSession> {
+    ) -> FabricResult<([u8; 16], ExecSession)> {
+        command.validate()?;
+        let exec_id = self.next_exec_id(pod_id).await?;
         let request = WireReq::VmShell {
             vm_id_hex: self.vm_of(pod_id).await?,
-            argv: with_environment(argv, env)?,
-            cwd: Some(cwd),
+            argv: command.argv,
+            cwd: Some(command.cwd),
             tty: Some(terminal.is_some()),
             rows: terminal.map(|t| t.rows),
             cols: terminal.map(|t| t.cols),
+            env: command.env,
+            exec_id: GuestExecId(exec_id),
+            process: command.process,
         };
         let mut stream = self.connect().await?;
         write_frame(&mut stream, &request).await?;
         match read_frame(&mut stream).await? {
-            WireResp::StreamReady => Ok(ExecSession::new(stream)),
+            WireResp::StreamReady => Ok((exec_id, ExecSession::new(stream))),
             WireResp::Error { message } => Err(FabricError::Transport(format!(
                 "fabricd VmShell: {message}"
             ))),
             other => Err(FabricError::InvalidState(format!(
                 "unexpected VmShell response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Send a Linux signal to a process of a pod, or with `all` to its whole process group.
+    ///
+    /// Fails with `InvalidState` when the guest refuses it, which it does until it has started the process and again once the process has ended.
+    pub async fn signal_exec(
+        &self,
+        pod_id: &str,
+        exec_id: [u8; 16],
+        signal: u32,
+        all: bool,
+    ) -> FabricResult<()> {
+        let request = WireReq::VmSignal {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            exec_id: GuestExecId(exec_id),
+            signal,
+            all,
+        };
+        match self.rpc(&request).await? {
+            WireResp::Ack => Ok(()),
+            WireResp::Error { message } => Err(FabricError::InvalidState(format!(
+                "fabricd VmSignal: {message}"
+            ))),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected VmSignal response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Fail with `Unsupported` if `fabricd` is older than the process state on `VmExec` and `VmShell`, which it would skip and run every command as root.
+    ///
+    /// `VmSignal` was added together with that state. A signal for a microVM that does not exist changes nothing, and is refused either way.
+    async fn require_process_state(&self) -> FabricResult<()> {
+        let request = WireReq::VmSignal {
+            vm_id_hex: "0".repeat(32),
+            exec_id: GuestExecId([0; 16]),
+            signal: 1,
+            all: false,
+        };
+        match self.rpc(&request).await? {
+            WireResp::Error { message } if message.starts_with(UNKNOWN_REQUEST) => {
+                Err(FabricError::Unsupported(
+                    "this fabricd is too old to apply the user, limits and signals of a process"
+                        .into(),
+                ))
+            }
+            WireResp::Error { .. } => Ok(()),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected VmSignal response: {other:?}"
             ))),
         }
     }
@@ -595,18 +675,13 @@ impl FabricDaemonRuntime {
             .ok_or_else(|| FabricError::NotFound(format!("no live microVM for '{pod_id}'")))
     }
 
-    /// Keep `process` for [`Self::take_exec`], unless its pod stopped while it was starting.
-    async fn keep_exec(&self, pod_id: &str, process: ExecProcess) -> FabricResult<[u8; 16]> {
+    /// An id for a new process of a pod, which no other process has.
+    async fn next_exec_id(&self, pod_id: &str) -> FabricResult<[u8; 16]> {
         let started_at = self
             .started_at
             .duration_since(UNIX_EPOCH)
             .map_err(|e| FabricError::InvalidState(format!("the clock is before 1970: {e}")))?;
         let mut live = self.live.lock().await;
-        if !live.vms.contains_key(pod_id) {
-            return Err(FabricError::NotFound(format!(
-                "pod '{pod_id}' stopped during the exec"
-            )));
-        }
         live.exec_seq += 1;
         let digest = blake3::Hasher::new()
             .update(b"ocishim/exec-id/v1")
@@ -616,8 +691,24 @@ impl FabricDaemonRuntime {
             .finalize();
         let mut exec_id = [0; 16];
         exec_id.copy_from_slice(&digest.as_bytes()[..16]);
-        live.execs.insert(exec_id, (pod_id.to_string(), process));
         Ok(exec_id)
+    }
+
+    /// Keep `process` for [`Self::take_exec`], unless its pod stopped while it was starting.
+    async fn keep_exec(
+        &self,
+        pod_id: &str,
+        exec_id: [u8; 16],
+        process: ExecProcess,
+    ) -> FabricResult<()> {
+        let mut live = self.live.lock().await;
+        if !live.vms.contains_key(pod_id) {
+            return Err(FabricError::NotFound(format!(
+                "pod '{pod_id}' stopped during the exec"
+            )));
+        }
+        live.execs.insert(exec_id, (pod_id.to_string(), process));
+        Ok(())
     }
 
     /// Write an initramfs to a new file in the work directory.
@@ -654,6 +745,7 @@ impl FabricDaemonRuntime {
 
     /// Boot an interactive microVM on `initrd` and keep that file for as long as the microVM lives.
     async fn boot_vm(&self, pod_id: &str, kernel: &Path, initrd: &[u8]) -> FabricResult<LiveVm> {
+        self.require_process_state().await?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
         let booted = self
             .rpc(&WireReq::VmBootInteractive {
@@ -823,20 +915,29 @@ impl ContainerRuntime for FabricDaemonRuntime {
     ///
     /// A command with no input runs to its end before this returns; one with a terminal or live input is returned while it runs. Either way [`Self::take_exec`] hands the process over.
     ///
-    /// Fails with `Unsupported` for a user, umask, group list, signal state, limit or capability set other than the guest agent's own.
+    /// The process gets the user, groups, umask, signal state and limits of `spec`. Capabilities are only taken away, so a user other than root has none.
     async fn exec(&self, pod_id: &str, spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
         let route = route(&spec)?;
-        let env = environment(&spec);
-        let process = match route {
+        let command = GuestCommand {
+            env: environment(&spec),
+            process: spec.process_attributes(),
+            argv: spec.argv,
+            cwd: spec.cwd,
+        };
+        let (exec_id, process) = match route {
             ExecRoute::Collect => {
+                command.validate()?;
+                let exec_id = self.next_exec_id(pod_id).await?;
                 let request = WireReq::VmExec {
                     vm_id_hex: self.vm_of(pod_id).await?,
-                    argv: spec.argv,
-                    cwd: Some(spec.cwd),
-                    env,
+                    argv: command.argv,
+                    cwd: Some(command.cwd),
+                    env: command.env,
                     stdin: Vec::new(),
+                    exec_id: GuestExecId(exec_id),
+                    process: command.process,
                 };
-                match self.rpc(&request).await? {
+                let process = match self.rpc(&request).await? {
                     WireResp::GuestExec {
                         exit_code,
                         stdout,
@@ -854,15 +955,17 @@ impl ContainerRuntime for FabricDaemonRuntime {
                             "unexpected VmExec response: {other:?}"
                         )))
                     }
-                }
+                };
+                (exec_id, process)
             }
-            ExecRoute::Stream(terminal) => ExecProcess::Running(
-                self.open_shell(pod_id, spec.argv, &env, spec.cwd, terminal)
-                    .await?,
-            ),
+            ExecRoute::Stream(terminal) => {
+                let (exec_id, session) = self.open_shell(pod_id, command, terminal).await?;
+                (exec_id, ExecProcess::Running(session))
+            }
         };
+        self.keep_exec(pod_id, exec_id, process).await?;
         Ok(ExecProcessHandle {
-            exec_id: self.keep_exec(pod_id, process).await?,
+            exec_id,
             remote_host_id: self.cfg.local_host,
             cutthrough_upgraded: false,
         })

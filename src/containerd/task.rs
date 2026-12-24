@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -40,7 +40,13 @@ const SIGNAL_EXIT: u32 = 128;
 const SIGKILL: u32 = 9;
 /// The signals whose default action ends a process and which are sent to ask for exactly that: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` and `SIGTERM`.
 const ENDING_SIGNALS: [u32; 5] = [1, 2, 3, SIGKILL, 15];
-/// How long output that was already on its way may take to arrive once the microVM has stopped.
+/// The numbers of the signals Linux has.
+const SIGNALS: std::ops::RangeInclusive<u32> = 1..=64;
+/// How long to keep sending a signal that the guest refuses for a process that has not been seen to end.
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait before each new attempt.
+const SIGNAL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long output that was already on its way may take to arrive once the process has been killed.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +64,10 @@ struct Process {
     stdio: StdioPaths,
     /// Held while the process starts.
     starting: Mutex<()>,
+    /// What the guest knows the process by, once it has started.
+    guest_id: OnceLock<[u8; 16]>,
+    /// Whether the guest has sent it `SIGKILL`.
+    killed: watch::Sender<bool>,
     state: watch::Sender<State>,
     /// The status to report if the guest reports none, for a process the shim is ending.
     ended_as: watch::Sender<Option<u32>>,
@@ -74,6 +84,8 @@ impl Process {
             command,
             stdio,
             starting: Mutex::new(()),
+            guest_id: OnceLock::new(),
+            killed: watch::Sender::new(false),
             state: watch::Sender::new(State::Created),
             ended_as: watch::Sender::new(None),
             input: Mutex::new(None),
@@ -316,7 +328,7 @@ impl Shared {
             .spec
             .ok_or_else(|| Status::new(Code::InvalidArgument, "the exec has no process spec"))?;
         // containerd marshals the runtime specification's types as JSON inside the `Any`.
-        let (command, not_applied) = spec::exec_command(&spec.value)?;
+        let (command, not_applied) = spec::exec_command(&spec.value, &task.init.command)?;
         if request.exec_id.is_empty() {
             return Err(Status::new(Code::InvalidArgument, "the exec has no id"));
         }
@@ -367,12 +379,7 @@ impl Shared {
                 format!("task {} is not running", request.id),
             ));
         }
-        let Command {
-            argv,
-            env,
-            cwd,
-            terminal,
-        } = process.command.clone();
+        let Command { guest, terminal } = process.command.clone();
         // The request says whether the client set the streams up for a terminal, and that is what counts.
         let terminal = process
             .stdio
@@ -381,11 +388,12 @@ impl Shared {
         let stdin = Input::open(&process.stdio.stdin)?;
         let stdout = Output::open(&process.stdio.stdout).await?;
         let stderr = Output::open(&process.stdio.stderr).await?;
-        let (mut input, output) = self
+        let (guest_id, session) = self
             .runtime
-            .open_shell(&request.id, argv, &env, cwd, terminal)
-            .await?
-            .split();
+            .open_shell(&request.id, guest, terminal)
+            .await?;
+        process.guest_id.get_or_init(|| guest_id);
+        let (mut input, output) = session.split();
         if stdin.is_none() && terminal.is_none() {
             // Fails when the process has already ended, which its output stream reports.
             let _ = input.close().await;
@@ -485,13 +493,19 @@ impl Shared {
         };
         tokio::pin!(exit);
         let mut gone = task.gone.subscribe();
-        let gone = async { gone.wait_for(|gone| *gone).await.map(drop) };
+        let mut killed = process.killed.subscribe();
+        let gone = async {
+            tokio::select! {
+                _ = gone.wait_for(|gone| *gone) => {}
+                _ = killed.wait_for(|killed| *killed) => {}
+            }
+        };
         let exit: Result<i32, String> = tokio::select! {
             exit = &mut exit => exit.map_err(|e: FabricError| e.to_string()),
-            _ = gone => {
+            () = gone => {
                 match tokio::time::timeout(DRAIN_TIMEOUT, exit).await {
                     Ok(exit) => exit.map_err(|e| e.to_string()),
-                    Err(_) => Err("the output did not end with the microVM".into()),
+                    Err(_) => Err("the output did not end with the process".into()),
                 }
             }
         };
@@ -610,7 +624,7 @@ impl Shared {
         })
     }
 
-    /// End the container for a signal that asks for that. Neither `fabricd` nor the guest agent can deliver one, so the process does not get to act on it, and any other signal or process is refused.
+    /// Send a signal to a process. A container that is not running yet, or is to be killed, ends with its microVM instead, which needs nothing from the guest.
     async fn kill(&self, request: KillRequest) -> Result<Empty, Status> {
         let (task, process) = self.process(&request.id, &request.exec_id).await?;
         if matches!(process.state(), State::Stopped { .. }) {
@@ -619,21 +633,77 @@ impl Shared {
                 "the process has already finished",
             ));
         }
-        if !request.exec_id.is_empty() {
+        if !SIGNALS.contains(&request.signal) {
             return Err(Status::new(
-                Code::Unimplemented,
-                "the guest agent cannot signal one process",
+                Code::InvalidArgument,
+                format!("{} is not a signal", request.signal),
             ));
         }
-        if !ENDING_SIGNALS.contains(&request.signal) {
-            return Err(Status::new(
-                Code::Unimplemented,
-                format!("the guest agent cannot deliver signal {}", request.signal),
-            ));
+        let is_container = request.exec_id.is_empty();
+        if !is_container || request.signal != SIGKILL {
+            let started = {
+                let _starting = process.starting.lock().await;
+                process.guest_id.get().copied()
+            };
+            if let Some(guest_id) = started {
+                return self.signal(&process, guest_id, &request).await;
+            }
+            if !is_container || !ENDING_SIGNALS.contains(&request.signal) {
+                return Err(Status::new(
+                    Code::FailedPrecondition,
+                    "the process has not been started",
+                ));
+            }
         }
-        let code = SIGNAL_EXIT + request.signal;
+        self.end_container(&task, SIGNAL_EXIT + request.signal)
+            .await
+    }
+
+    /// Have the guest signal a process that has started. The guest refuses it while it is still setting the process up, so it is asked again until the process is seen to end.
+    async fn signal(
+        &self,
+        process: &Process,
+        guest_id: [u8; 16],
+        request: &KillRequest,
+    ) -> Result<Empty, Status> {
+        let mut state = process.state.subscribe();
+        let give_up = tokio::time::Instant::now() + SIGNAL_TIMEOUT;
+        while let Err(refused) = self
+            .runtime
+            .signal_exec(&request.id, guest_id, request.signal, request.all)
+            .await
+        {
+            if !matches!(refused, FabricError::InvalidState(_))
+                || tokio::time::Instant::now() >= give_up
+            {
+                return Err(refused.into());
+            }
+            let ended = async {
+                state
+                    .wait_for(|state| matches!(state, State::Stopped { .. }))
+                    .await
+                    .map(drop)
+            };
+            if tokio::time::timeout(SIGNAL_INTERVAL, ended).await.is_ok() {
+                return Err(Status::new(
+                    Code::NotFound,
+                    "the process has already finished",
+                ));
+            }
+        }
+        if request.signal == SIGKILL {
+            // Nothing survives it, but the guest reports the end only once someone has read all the output.
+            process.ended_as.send_replace(Some(SIGNAL_EXIT + SIGKILL));
+            process.killed.send_replace(true);
+        }
+        Ok(Empty {})
+    }
+
+    /// Stop the microVM of a container, whose process then has the exit status `code`.
+    async fn end_container(&self, task: &Task, code: u32) -> Result<Empty, Status> {
+        let process = &task.init;
         process.ended_as.send_replace(Some(code));
-        if let Err(e) = self.stop_vm(&task).await {
+        if let Err(e) = self.stop_vm(task).await {
             process.ended_as.send_replace(None);
             return Err(e.into());
         }
@@ -645,7 +715,7 @@ impl Shared {
             // `supervise` records the end once the last output is through.
             task.gone.send_replace(true);
         } else {
-            self.end_task(&task, code).await;
+            self.end_task(task, code).await;
         }
         Ok(Empty {})
     }

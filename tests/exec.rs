@@ -309,6 +309,39 @@ async fn a_terminal_runs_through_vm_shell() {
 }
 
 #[tokio::test]
+async fn a_running_process_is_signalled_by_its_id() {
+    let host = host_with_pod(Guest::Stay).await;
+    let mut request = spec(&["/bin/app"]);
+    request.state.stdin = StdioMode::Pipe;
+    let handle = host.runtime.exec("pod-1", request).await.expect("exec");
+    let err = host
+        .runtime
+        .signal_exec("pod-1", [0; 16], 15, false)
+        .await
+        .expect_err("no such process");
+    assert!(matches!(err, FabricError::InvalidState(_)), "{err}");
+    host.runtime
+        .signal_exec("pod-1", handle.exec_id, 15, true)
+        .await
+        .expect("signal");
+    let sent = host.fabricd.signals().pop().expect("a signal");
+    assert_eq!(
+        sent.fields,
+        [
+            text(VM_ID),
+            Value::Bytes(handle.exec_id.to_vec()),
+            Value::Int(15),
+            Value::Bool(true),
+        ]
+    );
+    let Some(ExecProcess::Running(session)) = host.runtime.take_exec(handle.exec_id).await else {
+        panic!("a running process");
+    };
+    let (_input, mut events) = session.split();
+    assert_eq!(events.next().await.expect("event"), ExecEvent::Exit(143));
+}
+
+#[tokio::test]
 async fn piped_input_streams_without_a_terminal() {
     let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
     let mut request = spec(&["/bin/cat"]);

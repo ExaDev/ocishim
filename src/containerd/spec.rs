@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
+use fabric_schema::exec::{DroppedCapabilities, ProcessAttributes, ResourceLimit, SignalState};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::proto::Status;
 use super::ttrpc::Code;
-use crate::guest_exec::{TerminalSize, DEFAULT_TERMINAL};
+use crate::guest_exec::{GuestCommand, TerminalSize, DEFAULT_TERMINAL};
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -66,8 +67,29 @@ struct Process {
     args: Option<Vec<String>>,
     env: Option<Vec<String>>,
     cwd: String,
+    capabilities: Option<Capabilities>,
+    #[serde(default)]
+    rlimits: Vec<Rlimit>,
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+/// The names in each set. What a process may use at first, the effective and permitted sets, follows from these when it starts.
+#[derive(Debug, Default, Deserialize)]
+struct Capabilities {
+    #[serde(default)]
+    bounding: Vec<String>,
+    #[serde(default)]
+    inheritable: Vec<String>,
+    #[serde(default)]
+    ambient: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Rlimit {
+    r#type: String,
+    soft: u64,
+    hard: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,11 +99,15 @@ struct ConsoleSize {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct User {
     #[serde(default)]
     uid: u32,
     #[serde(default)]
     gid: u32,
+    umask: Option<u32>,
+    #[serde(default)]
+    additional_gids: Vec<u32>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -89,12 +115,78 @@ struct User {
 /// The pseudo-filesystems the guest mounts for itself.
 const GUEST_FILESYSTEMS: [&str; 6] = ["proc", "sysfs", "tmpfs", "devpts", "mqueue", "cgroup"];
 
+/// The umask of a process whose configuration has none.
+const DEFAULT_UMASK: u32 = 0o022;
+
+/// The limits by their Linux numbers, which start at 0.
+const RLIMITS: [&str; 16] = [
+    "RLIMIT_CPU",
+    "RLIMIT_FSIZE",
+    "RLIMIT_DATA",
+    "RLIMIT_STACK",
+    "RLIMIT_CORE",
+    "RLIMIT_RSS",
+    "RLIMIT_NPROC",
+    "RLIMIT_NOFILE",
+    "RLIMIT_MEMLOCK",
+    "RLIMIT_AS",
+    "RLIMIT_LOCKS",
+    "RLIMIT_SIGPENDING",
+    "RLIMIT_MSGQUEUE",
+    "RLIMIT_NICE",
+    "RLIMIT_RTPRIO",
+    "RLIMIT_RTTIME",
+];
+
+/// The capabilities by their Linux numbers, which start at 0.
+const CAPABILITIES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
 /// A process to start in the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
-    pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
-    pub cwd: String,
+    pub guest: GuestCommand,
     /// The size of its terminal, for a process that has one.
     pub terminal: Option<TerminalSize>,
 }
@@ -111,7 +203,7 @@ pub struct Container {
 
 /// Read and check the `config.json` in `bundle`.
 ///
-/// Fails with `Unimplemented` for a configuration the container could not run correctly without: a user other than root, bind mounts, devices, hooks, or a namespace to join.
+/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or a namespace to join.
 pub fn load_container(bundle: &Path) -> Result<Container, Status> {
     let path = bundle.join("config.json");
     let bytes = std::fs::read(&path)
@@ -133,7 +225,10 @@ fn container(bundle: &Path, config: &[u8]) -> Result<Container, Status> {
         )
     };
     let root = config.root.ok_or_else(|| missing("root"))?;
-    let (command, mut not_applied) = command(config.process.ok_or_else(|| missing("process"))?)?;
+    // A container that lists no capabilities has none.
+    let none = dropped(&Capabilities::default());
+    let process = config.process.ok_or_else(|| missing("process"))?;
+    let (command, mut not_applied) = command(process, none)?;
 
     if let Some(mount) = config.mounts.iter().find(|mount| {
         mount.options.iter().any(|o| o == "bind" || o == "rbind")
@@ -189,28 +284,96 @@ fn container(bundle: &Path, config: &[u8]) -> Result<Container, Status> {
     })
 }
 
-/// Read and check the `Process` JSON of an exec. The second value is what does not apply, as [`Container::not_applied`].
-pub fn exec_command(process: &[u8]) -> Result<(Command, Vec<String>), Status> {
-    command(serde_json::from_slice(process).map_err(|e| {
+/// Read and check the `Process` JSON of an exec in a container that runs `container`, whose capabilities it has if it lists none. The second value is what does not apply, as [`Container::not_applied`].
+pub fn exec_command(process: &[u8], container: &Command) -> Result<(Command, Vec<String>), Status> {
+    let process = serde_json::from_slice(process).map_err(|e| {
         Status::new(
             Code::InvalidArgument,
             format!("the exec's process spec: {e}"),
         )
-    })?)
+    })?;
+    command(process, container.guest.process.dropped_caps)
 }
 
-fn command(process: Process) -> Result<(Command, Vec<String>), Status> {
+/// The mask of `names`. Names this version of Linux does not have are left out.
+fn mask(names: &[String]) -> u64 {
+    CAPABILITIES
+        .iter()
+        .enumerate()
+        .filter(|(_, known)| names.iter().any(|name| name == *known))
+        .fold(0, |mask, (number, _)| mask | (1 << number))
+}
+
+/// What to take away to leave only what `kept` lists, capabilities it cannot name included.
+fn dropped(kept: &Capabilities) -> DroppedCapabilities {
+    DroppedCapabilities {
+        bounding: !mask(&kept.bounding),
+        inheritable: !mask(&kept.inheritable),
+        ambient: !mask(&kept.ambient),
+    }
+}
+
+fn limit(limit: &Rlimit) -> Result<ResourceLimit, Status> {
+    let resource = (0..)
+        .zip(RLIMITS)
+        .find_map(|(number, name)| (name == limit.r#type).then_some(number))
+        .ok_or_else(|| {
+            Status::new(
+                Code::InvalidArgument,
+                format!("there is no limit named '{}'", limit.r#type),
+            )
+        })?;
+    Ok(ResourceLimit {
+        resource,
+        soft: limit.soft,
+        hard: limit.hard,
+    })
+}
+
+/// `without_list` is what a process that lists no capabilities loses.
+fn command(
+    process: Process,
+    without_list: DroppedCapabilities,
+) -> Result<(Command, Vec<String>), Status> {
     let argv = process
         .args
         .filter(|args| !args.is_empty())
         .ok_or_else(|| Status::new(Code::InvalidArgument, "the process has no args"))?;
-    let User { uid, gid, rest } = process.user;
-    if (uid, gid) != (0, 0) {
-        return Err(Status::new(
-            Code::Unimplemented,
-            format!("the guest agent runs processes as root, not as {uid}:{gid}"),
-        ));
+    let User {
+        uid,
+        gid,
+        umask,
+        additional_gids,
+        rest,
+    } = process.user;
+    if let Some(capabilities) = &process.capabilities {
+        // The guest agent only takes capabilities away. Root has those of the bounding set without any of these.
+        if uid != 0 && !capabilities.ambient.is_empty() {
+            return Err(Status::new(
+                Code::Unimplemented,
+                format!(
+                    "the guest agent cannot give user {uid} the capabilities {}",
+                    capabilities.ambient.join(", ")
+                ),
+            ));
+        }
     }
+    let attributes = ProcessAttributes {
+        uid,
+        gid,
+        groups: additional_gids,
+        umask: umask.unwrap_or(DEFAULT_UMASK),
+        signals: SignalState::default(),
+        rlimits: process
+            .rlimits
+            .iter()
+            .map(limit)
+            .collect::<Result<_, Status>>()?,
+        dropped_caps: process.capabilities.as_ref().map_or(without_list, dropped),
+    };
+    attributes
+        .validate()
+        .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
     let env = process
         .env
         .unwrap_or_default()
@@ -241,9 +404,12 @@ fn command(process: Process) -> Result<(Command, Vec<String>), Status> {
     not_applied.extend(settings("process.user", &rest, &["username"]));
     Ok((
         Command {
-            argv,
-            env,
-            cwd: process.cwd,
+            guest: GuestCommand {
+                argv,
+                env,
+                cwd: process.cwd,
+                process: attributes,
+            },
             terminal,
         },
         not_applied,
@@ -311,24 +477,34 @@ mod tests {
         assert_eq!(
             container.command,
             Command {
-                argv: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
-                env: vec![
-                    ("PATH".into(), "/bin".into()),
-                    ("EQUALS".into(), "a=b".into())
-                ],
-                cwd: "/srv".into(),
+                guest: GuestCommand {
+                    argv: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
+                    env: vec![
+                        ("PATH".into(), "/bin".into()),
+                        ("EQUALS".into(), "a=b".into())
+                    ],
+                    cwd: "/srv".into(),
+                    process: ProcessAttributes {
+                        groups: vec![0, 10],
+                        rlimits: vec![ResourceLimit {
+                            resource: 7,
+                            soft: 1024,
+                            hard: 1024
+                        }],
+                        dropped_caps: DroppedCapabilities {
+                            bounding: !1,
+                            inheritable: !0,
+                            ambient: !0
+                        },
+                        ..ProcessAttributes::default()
+                    },
+                },
                 terminal: None,
             }
         );
         assert_eq!(
             container.not_applied,
-            [
-                "process.capabilities",
-                "process.noNewPrivileges",
-                "process.rlimits",
-                "process.user.additionalGids",
-                "linux.maskedPaths",
-            ]
+            ["process.noNewPrivileges", "linux.maskedPaths"]
         );
     }
 
@@ -366,9 +542,11 @@ mod tests {
     #[test]
     fn what_the_container_cannot_do_without_is_refused() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 7] = [
-            ("uid", |c| c["process"]["user"]["uid"] = json!(1000)),
-            ("gid", |c| c["process"]["user"]["gid"] = json!(1000)),
+        let cases: [(&str, Change); 6] = [
+            ("ambient capabilities of a user", |c| {
+                c["process"]["user"]["uid"] = json!(1000);
+                c["process"]["capabilities"]["ambient"] = json!(["CAP_NET_BIND_SERVICE"]);
+            }),
             ("bind mount", |c| {
                 c["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind"]}]);
             }),
@@ -395,10 +573,55 @@ mod tests {
         }
     }
 
+    /// The last of each kind, whose numbers are `RLIMIT_RTTIME` and `CAP_CHECKPOINT_RESTORE` in Linux.
     #[test]
-    fn a_configuration_without_a_command_is_malformed() {
+    fn limits_and_capabilities_have_their_linux_numbers() {
+        let process = check(|c| {
+            c["process"]["rlimits"] =
+                json!([{"type": "RLIMIT_RTTIME", "soft": 1, "hard": u64::MAX}]);
+            c["process"]["capabilities"] = json!({
+                "bounding": ["CAP_CHECKPOINT_RESTORE", "CAP_SYS_CHROOT", "CAP_OF_THE_FUTURE"]
+            });
+        })
+        .unwrap()
+        .command
+        .guest
+        .process;
+        assert_eq!(
+            process.rlimits,
+            [ResourceLimit {
+                resource: 15,
+                soft: 1,
+                hard: u64::MAX
+            }]
+        );
+        assert_eq!(process.dropped_caps.bounding, !((1 << 40) | (1 << 18)));
+    }
+
+    #[test]
+    fn an_exec_without_capabilities_has_those_of_the_container() {
+        let container = check(|_| {}).unwrap().command;
+        let exec = |capabilities: Value| {
+            let process = json!({"args": ["ls"], "cwd": "/", "capabilities": capabilities});
+            let (command, _) = exec_command(process.to_string().as_bytes(), &container).unwrap();
+            command.guest.process.dropped_caps.bounding
+        };
+        assert_eq!(exec(Value::Null), !1);
+        assert_eq!(exec(json!({"bounding": ["CAP_KILL"]})), !(1 << 5));
+        assert_eq!(exec(json!({})), !0);
+    }
+
+    #[test]
+    fn a_malformed_configuration_is_an_invalid_argument() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 4] = [
+        let cases: [(&str, Change); 7] = [
+            ("limit", |c| {
+                c["process"]["rlimits"] = json!([{"type": "RLIMIT_LUCK", "soft": 1, "hard": 1}]);
+            }),
+            ("limits the wrong way round", |c| {
+                c["process"]["rlimits"] = json!([{"type": "RLIMIT_CPU", "soft": 2, "hard": 1}]);
+            }),
+            ("umask", |c| c["process"]["user"]["umask"] = json!(0o1000)),
             ("process", |c| c["process"] = Value::Null),
             ("args", |c| c["process"]["args"] = json!([])),
             ("root", |c| c["root"] = Value::Null),
