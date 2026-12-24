@@ -1,13 +1,14 @@
 //! Real Tier-C [`ContainerRuntime`] backed by `fabricd`'s local Unix control socket
-//! (`DaemonControlReq::VmBoot`, `VmWait`, `VmList`, `VmSnapshot`, `VmStop`).
+//! (`DaemonControlReq::VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
+//! `VmSnapshot`, `VmStop`).
 //!
 //! Preserves Tier C isolation: encodes/decodes the exact `minicbor` wire contract of
 //! `fabric-node::daemon` over `tokio::net::UnixStream` without depending on `fabric-node` or
 //! `fabric-vmm`. Every capability not wired to a real live guest dataplane returns
 //! `FabricError::Unsupported` rather than silently succeeding in memory.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -19,14 +20,15 @@ use fabric_traits::{
     RuntimeHandle,
 };
 use minicbor::{Decode, Encode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
+use crate::guest_exec::{
+    environment, read_frame, route, with_environment, write_frame, ExecOutput, ExecProcess,
+    ExecRoute, ExecSession, TerminalSize,
+};
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput};
 use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
-
-const MAX_DAEMON_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// Subset of `fabric_node::daemon::DaemonControlReq` matching its exact CBOR variant indices.
 #[allow(clippy::enum_variant_names)]
@@ -67,6 +69,53 @@ enum WireReq {
         vm_id_hex: String,
         #[n(1)]
         timeout_ms: u64,
+    },
+    #[n(17)]
+    VmBootInteractive {
+        #[n(0)]
+        kernel_path: String,
+        #[n(1)]
+        initrd_path: Option<String>,
+        #[n(2)]
+        cmdline: String,
+        #[n(3)]
+        vcpus: u32,
+        #[n(4)]
+        memory_bytes: u64,
+        #[n(5)]
+        runtime_id: Option<String>,
+        #[n(6)]
+        workspace_dir: Option<String>,
+        #[n(7)]
+        enable_rosetta: bool,
+    },
+    #[n(18)]
+    VmExec {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        cwd: Option<String>,
+        #[n(3)]
+        env: Vec<(String, String)>,
+        #[cbor(n(4), with = "minicbor::bytes")]
+        stdin: Vec<u8>,
+    },
+    #[n(19)]
+    VmShell {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        argv: Vec<String>,
+        #[n(2)]
+        cwd: Option<String>,
+        #[n(3)]
+        tty: Option<bool>,
+        #[n(4)]
+        rows: Option<u16>,
+        #[n(5)]
+        cols: Option<u16>,
     },
 }
 
@@ -119,6 +168,34 @@ enum WireResp {
         #[n(1)]
         serial: String,
     },
+    #[n(18)]
+    GuestExec {
+        #[n(0)]
+        exit_code: i32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        stdout: Vec<u8>,
+        #[cbor(n(2), with = "minicbor::bytes")]
+        stderr: Vec<u8>,
+    },
+    #[n(19)]
+    StreamReady,
+}
+
+/// A microVM this runtime booted, and the initramfs file written for it.
+#[derive(Debug)]
+struct LiveVm {
+    vm_id_hex: String,
+    initrd_path: PathBuf,
+}
+
+/// The microVMs by container or pod id, and the processes started in them that no one has taken yet.
+#[derive(Debug, Default)]
+struct LiveState {
+    vms: BTreeMap<String, LiveVm>,
+    /// Pod ids whose microVM is on its way up.
+    booting: BTreeSet<String>,
+    execs: BTreeMap<[u8; 16], (String, ExecProcess)>,
+    exec_seq: u64,
 }
 
 /// Configuration for [`FabricDaemonRuntime`].
@@ -179,7 +256,9 @@ pub struct FabricDaemonRuntime {
     cfg: FabricDaemonConfig,
     oci: OciRegistryClient,
     image_cache: Mutex<BTreeMap<String, RealPulledOciImage>>,
-    live_vms: Mutex<BTreeMap<String, String>>,
+    live: Mutex<LiveState>,
+    /// Tells the exec ids of this instance from those of another one for the same pod.
+    started_at: SystemTime,
     snap_seq: Mutex<u64>,
 }
 
@@ -194,7 +273,8 @@ impl FabricDaemonRuntime {
             cfg,
             oci,
             image_cache: Mutex::new(BTreeMap::new()),
-            live_vms: Mutex::new(BTreeMap::new()),
+            live: Mutex::new(LiveState::default()),
+            started_at: SystemTime::now(),
             snap_seq: Mutex::new(1),
         }
     }
@@ -203,50 +283,21 @@ impl FabricDaemonRuntime {
         &self.cfg
     }
 
-    async fn rpc(&self, req: &WireReq) -> FabricResult<WireResp> {
-        let mut stream = UnixStream::connect(&self.cfg.daemon_socket)
+    async fn connect(&self) -> FabricResult<UnixStream> {
+        UnixStream::connect(&self.cfg.daemon_socket)
             .await
             .map_err(|e| {
                 FabricError::Transport(format!(
                     "connect fabricd socket '{}': {e}",
                     self.cfg.daemon_socket.display()
                 ))
-            })?;
-        let payload = minicbor::to_vec(req)
-            .map_err(|e| FabricError::InvalidState(format!("encode fabricd req: {e}")))?;
-        let len_u32 = u32::try_from(payload.len())
-            .map_err(|_| FabricError::InvalidState("fabricd req exceeds u32".into()))?;
-        stream
-            .write_all(&len_u32.to_be_bytes())
-            .await
-            .map_err(|e| FabricError::Transport(format!("write fabricd frame len: {e}")))?;
-        stream
-            .write_all(&payload)
-            .await
-            .map_err(|e| FabricError::Transport(format!("write fabricd frame body: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| FabricError::Transport(format!("flush fabricd stream: {e}")))?;
+            })
+    }
 
-        let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| FabricError::Transport(format!("read fabricd resp len: {e}")))?;
-        let resp_len = u32::from_be_bytes(len_buf) as usize;
-        if resp_len == 0 || resp_len > MAX_DAEMON_FRAME_LEN {
-            return Err(FabricError::InvalidState(format!(
-                "invalid fabricd frame length {resp_len}"
-            )));
-        }
-        let mut resp_buf = vec![0u8; resp_len];
-        stream
-            .read_exact(&mut resp_buf)
-            .await
-            .map_err(|e| FabricError::Transport(format!("read fabricd resp body: {e}")))?;
-        minicbor::decode(&resp_buf)
-            .map_err(|e| FabricError::InvalidState(format!("decode fabricd resp: {e}")))
+    async fn rpc(&self, req: &WireReq) -> FabricResult<WireResp> {
+        let mut stream = self.connect().await?;
+        write_frame(&mut stream, req).await?;
+        read_frame(&mut stream).await
     }
 
     /// List live microVMs currently registered with `fabricd`.
@@ -302,23 +353,7 @@ impl FabricDaemonRuntime {
             target_arch,
             timeout,
         } = req;
-        let kernel = self.cfg.kernel_path.as_ref().ok_or_else(|| {
-            FabricError::Unsupported(
-                "kernel_path (FABRIC_KERNEL_PATH / --kernel) is required to boot microVMs".into(),
-            )
-        })?;
-        let guest_init = self.cfg.guest_init_path.as_ref().ok_or_else(|| {
-            FabricError::Unsupported(
-                "guest_init_path (FABRIC_GUEST_INIT_BIN / --guest-init) is required to boot microVMs"
-                    .into(),
-            )
-        })?;
-        let guest_init_bin = std::fs::read(guest_init).map_err(|e| {
-            FabricError::Transport(format!(
-                "read guest init binary '{}': {e}",
-                guest_init.display()
-            ))
-        })?;
+        let (kernel, guest_init_bin) = self.boot_files()?;
 
         let pulled = self
             .pull_and_cache(&image_ref, target_arch.as_deref())
@@ -367,35 +402,9 @@ impl FabricDaemonRuntime {
             env: env_map.into_iter().collect(),
             cwd,
         };
-        let initrd_bytes = build_oci_initramfs(&pulled.layer_blobs, &guest_init_bin, &spec)?;
+        let initrd_bytes = build_oci_initramfs(&pulled.layer_blobs, &guest_init_bin, Some(&spec))?;
 
-        std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| {
-            FabricError::Transport(format!(
-                "create work_dir '{}': {e}",
-                self.cfg.work_dir.display()
-            ))
-        })?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let safe_id: String = container_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let initrd_path = self
-            .cfg
-            .work_dir
-            .join(format!("initrd-{safe_id}-{nonce}.cpio"));
-        std::fs::write(&initrd_path, &initrd_bytes).map_err(|e| {
-            FabricError::Transport(format!("write initrd '{}': {e}", initrd_path.display()))
-        })?;
+        let initrd_path = self.write_initrd(&container_id, &initrd_bytes)?;
 
         let console = if self.cfg.runtime_id == RuntimeId::CORE_VZ {
             "hvc0"
@@ -436,10 +445,13 @@ impl FabricDaemonRuntime {
         };
 
         let vm_id_hex = vm_info.vm_id_hex.clone();
-        self.live_vms
-            .lock()
-            .await
-            .insert(container_id.clone(), vm_id_hex.clone());
+        self.live.lock().await.vms.insert(
+            container_id.clone(),
+            LiveVm {
+                vm_id_hex: vm_id_hex.clone(),
+                initrd_path: initrd_path.clone(),
+            },
+        );
 
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let wait_res = self
@@ -450,7 +462,7 @@ impl FabricDaemonRuntime {
             .await;
 
         // Always stop the VM slot and remove temporary initrd once finished.
-        self.live_vms.lock().await.remove(&container_id);
+        self.live.lock().await.vms.remove(&container_id);
         let _ = self.rpc(&WireReq::VmStop { vm_id_hex }).await;
         let _ = std::fs::remove_file(&initrd_path);
 
@@ -478,19 +490,226 @@ impl FabricDaemonRuntime {
         }
     }
 
+    /// Stop the microVM of a container or pod and drop what was started in it. Does nothing when there is none.
     pub async fn stop_container_vm(&self, container_id: &str) -> FabricResult<()> {
-        let vm_id_hex = self.live_vms.lock().await.remove(container_id);
-        if let Some(id) = vm_id_hex {
-            match self.rpc(&WireReq::VmStop { vm_id_hex: id }).await? {
-                WireResp::Ack => Ok(()),
-                WireResp::Error { message } => Err(FabricError::Transport(message)),
-                other => Err(FabricError::InvalidState(format!(
-                    "unexpected VmStop response: {other:?}"
-                ))),
-            }
-        } else {
-            Ok(())
+        let vm = {
+            let mut live = self.live.lock().await;
+            live.execs.retain(|_, (pod_id, _)| pod_id != container_id);
+            live.vms.remove(container_id)
+        };
+        let Some(LiveVm {
+            vm_id_hex,
+            initrd_path,
+        }) = vm
+        else {
+            return Ok(());
+        };
+        let stopped = match self.rpc(&WireReq::VmStop { vm_id_hex }).await? {
+            WireResp::Ack => Ok(()),
+            WireResp::Error { message } => Err(FabricError::Transport(message)),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected VmStop response: {other:?}"
+            ))),
+        };
+        std::fs::remove_file(&initrd_path).map_err(|e| {
+            FabricError::Transport(format!("remove initrd '{}': {e}", initrd_path.display()))
+        })?;
+        stopped
+    }
+
+    /// Hand over a process started by `exec()`. Each one can be taken once, until its pod stops.
+    pub async fn take_exec(&self, exec_id: [u8; 16]) -> Option<ExecProcess> {
+        let (_, process) = self.live.lock().await.execs.remove(&exec_id)?;
+        Some(process)
+    }
+
+    /// Start a process whose input and output are streamed, on a terminal when `terminal` is given.
+    pub async fn open_shell(
+        &self,
+        pod_id: &str,
+        argv: Vec<String>,
+        env: &[(String, String)],
+        cwd: String,
+        terminal: Option<TerminalSize>,
+    ) -> FabricResult<ExecSession> {
+        let request = WireReq::VmShell {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            argv: with_environment(argv, env)?,
+            cwd: Some(cwd),
+            tty: Some(terminal.is_some()),
+            rows: terminal.map(|t| t.rows),
+            cols: terminal.map(|t| t.cols),
+        };
+        let mut stream = self.connect().await?;
+        write_frame(&mut stream, &request).await?;
+        match read_frame(&mut stream).await? {
+            WireResp::StreamReady => Ok(ExecSession::new(stream)),
+            WireResp::Error { message } => Err(FabricError::Transport(format!(
+                "fabricd VmShell: {message}"
+            ))),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected VmShell response: {other:?}"
+            ))),
         }
+    }
+
+    async fn vm_of(&self, pod_id: &str) -> FabricResult<String> {
+        self.live
+            .lock()
+            .await
+            .vms
+            .get(pod_id)
+            .map(|vm| vm.vm_id_hex.clone())
+            .ok_or_else(|| FabricError::NotFound(format!("no live microVM for '{pod_id}'")))
+    }
+
+    /// Keep `process` for [`Self::take_exec`], unless its pod stopped while it was starting.
+    async fn keep_exec(&self, pod_id: &str, process: ExecProcess) -> FabricResult<[u8; 16]> {
+        let started_at = self
+            .started_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| FabricError::InvalidState(format!("the clock is before 1970: {e}")))?;
+        let mut live = self.live.lock().await;
+        if !live.vms.contains_key(pod_id) {
+            return Err(FabricError::NotFound(format!(
+                "pod '{pod_id}' stopped during the exec"
+            )));
+        }
+        live.exec_seq += 1;
+        let digest = blake3::Hasher::new()
+            .update(b"ocishim/exec-id/v1")
+            .update(&started_at.as_nanos().to_le_bytes())
+            .update(&live.exec_seq.to_le_bytes())
+            .update(pod_id.as_bytes())
+            .finalize();
+        let mut exec_id = [0; 16];
+        exec_id.copy_from_slice(&digest.as_bytes()[..16]);
+        live.execs.insert(exec_id, (pod_id.to_string(), process));
+        Ok(exec_id)
+    }
+
+    /// Write an initramfs to a new file in the work directory.
+    fn write_initrd(&self, id: &str, bytes: &[u8]) -> FabricResult<PathBuf> {
+        std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| {
+            FabricError::Transport(format!(
+                "create work_dir '{}': {e}",
+                self.cfg.work_dir.display()
+            ))
+        })?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let safe_id: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = self
+            .cfg
+            .work_dir
+            .join(format!("initrd-{safe_id}-{nonce}.cpio"));
+        std::fs::write(&path, bytes).map_err(|e| {
+            FabricError::Transport(format!("write initrd '{}': {e}", path.display()))
+        })?;
+        Ok(path)
+    }
+
+    /// Boot an interactive microVM on `initrd` and keep that file for as long as the microVM lives.
+    async fn boot_vm(&self, pod_id: &str, kernel: &Path, initrd: &[u8]) -> FabricResult<LiveVm> {
+        let initrd_path = self.write_initrd(pod_id, initrd)?;
+        let booted = self
+            .rpc(&WireReq::VmBootInteractive {
+                kernel_path: kernel.display().to_string(),
+                initrd_path: Some(initrd_path.display().to_string()),
+                // fabricd adds the console of the runtime it picks and the guest agent's mode.
+                cmdline: "panic=-1".into(),
+                vcpus: self.cfg.vcpus,
+                memory_bytes: self.cfg.memory_bytes,
+                runtime_id: Some(self.cfg.runtime_id.clone()),
+                workspace_dir: None,
+                enable_rosetta: false,
+            })
+            .await
+            .and_then(|resp| match resp {
+                WireResp::VmInfo(info) => Ok(info.vm_id_hex),
+                WireResp::Error { message } => Err(FabricError::Transport(format!(
+                    "fabricd VmBootInteractive: {message}"
+                ))),
+                other => Err(FabricError::InvalidState(format!(
+                    "unexpected VmBootInteractive response: {other:?}"
+                ))),
+            });
+        match booted {
+            Ok(vm_id_hex) => Ok(LiveVm {
+                vm_id_hex,
+                initrd_path,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&initrd_path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Boot `initrd` as the pod `pod_id`, with the guest agent that `exec()` needs.
+    async fn boot_pod(
+        &self,
+        pod_id: &str,
+        kernel: &Path,
+        initrd: &[u8],
+    ) -> FabricResult<RuntimeHandle> {
+        let entity_id = derive_entity_id(&self.cfg.local_host.0, pod_id.as_bytes())?;
+        let runtime_id = RuntimeId::new(&self.cfg.runtime_id)?;
+        {
+            let mut live = self.live.lock().await;
+            if live.vms.contains_key(pod_id) || !live.booting.insert(pod_id.to_string()) {
+                return Err(FabricError::InvalidState(format!(
+                    "pod '{pod_id}' already has a microVM"
+                )));
+            }
+        }
+        let booted = self.boot_vm(pod_id, kernel, initrd).await;
+        {
+            let mut live = self.live.lock().await;
+            live.booting.remove(pod_id);
+            live.vms.insert(pod_id.to_string(), booted?);
+        }
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&blake3::hash(pod_id.as_bytes()).as_bytes()[0..16]);
+        Ok(RuntimeHandle {
+            session_id,
+            host_id: self.cfg.local_host,
+            runtime_id,
+            wg_vip: derive_wg_vip(self.cfg.fabric_id, &entity_id),
+        })
+    }
+
+    /// The kernel and the guest init binary microVMs boot with.
+    fn boot_files(&self) -> FabricResult<(&Path, Vec<u8>)> {
+        let kernel = self.cfg.kernel_path.as_deref().ok_or_else(|| {
+            FabricError::Unsupported(
+                "kernel_path (FABRIC_KERNEL_PATH / --kernel) is required to boot microVMs".into(),
+            )
+        })?;
+        let guest_init = self.cfg.guest_init_path.as_deref().ok_or_else(|| {
+            FabricError::Unsupported(
+                "guest_init_path (FABRIC_GUEST_INIT_BIN / --guest-init) is required to boot microVMs"
+                    .into(),
+            )
+        })?;
+        let guest_init_bin = std::fs::read(guest_init).map_err(|e| {
+            FabricError::Transport(format!(
+                "read guest init binary '{}': {e}",
+                guest_init.display()
+            ))
+        })?;
+        Ok((kernel, guest_init_bin))
     }
 }
 
@@ -544,99 +763,70 @@ impl ContainerRuntime for FabricDaemonRuntime {
         pod_id: &str,
         image: &ArtifactRoot,
     ) -> FabricResult<RuntimeHandle> {
-        let kernel = self.cfg.kernel_path.as_ref().ok_or_else(|| {
-            FabricError::Unsupported(
-                "kernel_path (FABRIC_KERNEL_PATH / --kernel) is required for create_pod_microvm"
-                    .into(),
-            )
-        })?;
-        let guest_init = self.cfg.guest_init_path.as_ref().ok_or_else(|| {
-            FabricError::Unsupported(
-                "guest_init_path (FABRIC_GUEST_INIT_BIN / --guest-init) is required for create_pod_microvm"
-                    .into(),
-            )
-        })?;
-        let guest_init_bin = std::fs::read(guest_init).map_err(|e| {
-            FabricError::Transport(format!(
-                "read guest init binary '{}': {e}",
-                guest_init.display()
-            ))
-        })?;
-        let cached_layers = self
+        let (kernel, guest_init_bin) = self.boot_files()?;
+        let layers = self
             .image_cache
             .lock()
             .await
             .values()
             .find(|img| img.artifact.artifact_root.root_hash == image.root_hash)
             .map(|img| img.layer_blobs.clone())
-            .unwrap_or_default();
-        let spec = GuestRunSpec {
-            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
-            env: Vec::new(),
-            cwd: "/".into(),
-        };
-        let initrd_bytes = build_oci_initramfs(&cached_layers, &guest_init_bin, &spec)?;
-        std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| {
-            FabricError::Transport(format!(
-                "create work_dir '{}': {e}",
-                self.cfg.work_dir.display()
-            ))
-        })?;
-        let initrd_path = self.cfg.work_dir.join(format!("pod-{pod_id}.cpio"));
-        std::fs::write(&initrd_path, &initrd_bytes).map_err(|e| {
-            FabricError::Transport(format!("write initrd '{}': {e}", initrd_path.display()))
-        })?;
-        let console = if self.cfg.runtime_id == RuntimeId::CORE_VZ {
-            "hvc0"
-        } else if self.cfg.target_arch == "amd64" {
-            "ttyS0"
-        } else {
-            "ttyAMA0"
-        };
-        let cmdline = format!("console={console} panic=-1");
-        let resp = self
-            .rpc(&WireReq::VmBoot {
-                kernel_path: kernel.display().to_string(),
-                initrd_path: Some(initrd_path.display().to_string()),
-                cmdline,
-                vcpus: self.cfg.vcpus,
-                memory_bytes: self.cfg.memory_bytes,
-                runtime_id: Some(self.cfg.runtime_id.clone()),
-            })
-            .await?;
-        let vm = match resp {
-            WireResp::VmInfo(info) => info,
-            WireResp::Error { message } => {
-                let _ = std::fs::remove_file(&initrd_path);
-                return Err(FabricError::Transport(message));
-            }
-            other => {
-                let _ = std::fs::remove_file(&initrd_path);
-                return Err(FabricError::InvalidState(format!(
-                    "unexpected VmBoot response: {other:?}"
-                )));
-            }
-        };
-        self.live_vms
-            .lock()
-            .await
-            .insert(pod_id.to_string(), vm.vm_id_hex.clone());
-        let entity_id = derive_entity_id(&self.cfg.local_host.0, pod_id.as_bytes())?;
-        let wg_vip = derive_wg_vip(self.cfg.fabric_id, &entity_id);
-        let mut session_id = [0u8; 16];
-        session_id.copy_from_slice(&blake3::hash(pod_id.as_bytes()).as_bytes()[0..16]);
-        Ok(RuntimeHandle {
-            session_id,
-            host_id: self.cfg.local_host,
-            runtime_id: RuntimeId::new(&self.cfg.runtime_id)?,
-            wg_vip,
-        })
+            .ok_or_else(|| {
+                FabricError::NotFound(format!(
+                    "the image for pod '{pod_id}' was not resolved by this runtime, so its layers are not here"
+                ))
+            })?;
+        let initrd = build_oci_initramfs(&layers, &guest_init_bin, None)?;
+        self.boot_pod(pod_id, kernel, &initrd).await
     }
 
-    async fn exec(&self, pod_id: &str, _spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
-        Err(FabricError::Unsupported(format!(
-            "live interactive exec into pod '{pod_id}' requires guest vsock agent (use container start command execution)"
-        )))
+    /// Start a process in a running pod.
+    ///
+    /// A command with no input runs to its end before this returns; one with a terminal or live input is returned while it runs. Either way [`Self::take_exec`] hands the process over.
+    ///
+    /// Fails with `Unsupported` for a user, umask, group list, signal state, limit or capability set other than the guest agent's own.
+    async fn exec(&self, pod_id: &str, spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
+        let route = route(&spec)?;
+        let env = environment(&spec);
+        let process = match route {
+            ExecRoute::Collect => {
+                let request = WireReq::VmExec {
+                    vm_id_hex: self.vm_of(pod_id).await?,
+                    argv: spec.argv,
+                    cwd: Some(spec.cwd),
+                    env,
+                    stdin: Vec::new(),
+                };
+                match self.rpc(&request).await? {
+                    WireResp::GuestExec {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    } => ExecProcess::Finished(ExecOutput {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    }),
+                    WireResp::Error { message } => {
+                        return Err(FabricError::Transport(format!("fabricd VmExec: {message}")))
+                    }
+                    other => {
+                        return Err(FabricError::InvalidState(format!(
+                            "unexpected VmExec response: {other:?}"
+                        )))
+                    }
+                }
+            }
+            ExecRoute::Stream(terminal) => ExecProcess::Running(
+                self.open_shell(pod_id, spec.argv, &env, spec.cwd, terminal)
+                    .await?,
+            ),
+        };
+        Ok(ExecProcessHandle {
+            exec_id: self.keep_exec(pod_id, process).await?,
+            remote_host_id: self.cfg.local_host,
+            cutthrough_upgraded: false,
+        })
     }
 
     async fn attach_bind_mount(&self, pod_id: &str, _src: &str, _dst: &str) -> FabricResult<()> {
@@ -667,13 +857,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
     }
 
     async fn commit_merkle(&self, pod_id: &str) -> FabricResult<Digest32> {
-        let vm_id_hex = self
-            .live_vms
-            .lock()
-            .await
-            .get(pod_id)
-            .cloned()
-            .ok_or_else(|| FabricError::NotFound(format!("no live microVM for '{pod_id}'")))?;
+        let vm_id_hex = self.vm_of(pod_id).await?;
         let seq = {
             let mut g = self.snap_seq.lock().await;
             let cur = *g;
