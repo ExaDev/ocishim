@@ -697,8 +697,9 @@ impl ContainerRuntime for FabricDaemonRuntime {
     }
 
     async fn import_oci_stack_bundle(&self, bundle_ref: &str) -> FabricResult<StackReleaseSpec> {
-        Err(FabricError::Unsupported(format!(
-            "importing OCI StackRelease bundle '{bundle_ref}' is not yet backed by live registry fetch"
-        )))
+        self.oci
+            .pull_stack_bundle(bundle_ref, self.cfg.registry_endpoint.as_deref())
+            .await?
+            .into_stack_release()
     }
 }
