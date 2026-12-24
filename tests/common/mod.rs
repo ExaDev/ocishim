@@ -227,6 +227,12 @@ impl FakeFabricd {
             .collect()
     }
 
+    /// The variant index of every request, in the order they came.
+    pub fn operations(&self) -> Vec<u32> {
+        let requests = self.daemon.requests.lock().expect("request log");
+        requests.iter().map(|request| request.op).collect()
+    }
+
     pub fn is_running(&self) -> bool {
         *self.daemon.running.borrow()
     }

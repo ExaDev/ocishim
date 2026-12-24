@@ -12,10 +12,18 @@ use containerd_shim_protos::protobuf::well_known_types::empty::Empty;
 use containerd_shim_protos::protobuf::Message;
 use containerd_shim_protos::shim::events::ForwardRequest;
 use containerd_shim_protos::shim_async::{create_events, Client, Events, TaskClient};
+use ocishim::containerd::events::Publisher;
+use ocishim::containerd::log::Log;
+use ocishim::containerd::task::TaskService;
+use ocishim::containerd::ttrpc::serve;
+use ocishim::{FabricDaemonConfig, FabricDaemonRuntime};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
+use tokio::net::UnixListener;
 use tokio::sync::mpsc;
+
+use super::{FakeFabricd, Guest};
 
 /// Longer than anything here takes, so that only a hang reaches it.
 pub const PATIENCE: Duration = Duration::from_secs(60);
@@ -31,8 +39,16 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn new(dir: &Path) -> Self {
-        let path = dir.join("bundle");
+        Self::named(dir, "bundle")
+    }
+
+    pub fn named(dir: &Path, name: &str) -> Self {
+        let path = dir.join(name);
         std::fs::create_dir_all(path.join("rootfs/bin")).expect("rootfs");
+        // Kept on disk, while the bundle itself is in memory.
+        let work = dir.join(format!("{name}-work"));
+        std::fs::create_dir(&work).expect("work");
+        std::os::unix::fs::symlink(&work, path.join("work")).expect("link to work");
         std::fs::write(path.join("rootfs/bin/app"), b"app-binary").expect("app");
         let bundle = Self { path };
         bundle.configure(|_| {});
@@ -50,6 +66,18 @@ impl Bundle {
         });
         change(&mut config);
         std::fs::write(self.path.join("config.json"), config.to_string()).expect("config");
+    }
+
+    /// Make this the container `id` of the pod `sandbox`, or the sandbox itself, as the CRI plugin of containerd does.
+    pub fn join_pod(&self, sandbox: &str, args: &[&str]) {
+        self.configure(|config| {
+            config["process"] = process(args);
+            config["annotations"] = json!({"io.kubernetes.cri.sandbox-id": sandbox});
+            config["linux"]["namespaces"] = json!([
+                {"type": "pid"},
+                {"type": "network", "path": "/proc/1/ns/net"}
+            ]);
+        });
     }
 
     pub fn fifo(&self, name: &str) -> String {
@@ -111,6 +139,46 @@ pub fn open_stdin(path: &str) -> pipe::Sender {
 
 pub async fn connect(address: &str) -> TaskClient {
     TaskClient::new(Client::connect(address).await.expect("connect"))
+}
+
+/// The task service on a socket of its own in this process, with a stand-in for `fabricd` behind it.
+pub struct ShimServer {
+    pub fabricd: FakeFabricd,
+    pub events: EventServer,
+    pub client: TaskClient,
+    pub address: String,
+    pub server: tokio::task::JoinHandle<()>,
+}
+
+impl ShimServer {
+    /// `work_dir` is where the runtime keeps the files of its microVMs.
+    pub async fn start(dir: &Path, work_dir: &Path, guest: Guest) -> Self {
+        std::fs::write(dir.join("vmlinux"), b"kernel").expect("kernel");
+        std::fs::write(dir.join("init"), b"guest-init").expect("init");
+        let fabricd = FakeFabricd::start(dir, guest);
+        let events_socket = dir.join("events.sock");
+        let events = EventServer::start(&events_socket).await;
+        let runtime = FabricDaemonRuntime::new(FabricDaemonConfig {
+            kernel_path: Some(dir.join("vmlinux")),
+            guest_init_path: Some(dir.join("init")),
+            work_dir: work_dir.to_path_buf(),
+            ..FabricDaemonConfig::host_default(fabricd.socket.clone())
+        });
+        let publisher = Publisher::new("test-ns".into(), Some(events_socket), Log::none());
+        let service = TaskService::new(runtime, publisher, Log::none());
+        let socket = dir.join("shim.sock");
+        let listener = UnixListener::bind(&socket).expect("bind shim");
+        let stopped = service.stopped();
+        let server = tokio::spawn(serve(listener, Arc::new(service), stopped, Log::none()));
+        let address = format!("unix://{}", socket.display());
+        Self {
+            fabricd,
+            events,
+            client: connect(&address).await,
+            address,
+            server,
+        }
+    }
 }
 
 /// Containerd's side of event forwarding.

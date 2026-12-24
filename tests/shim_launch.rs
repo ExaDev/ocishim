@@ -5,7 +5,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use common::task::{connect, soon, Bundle, EventServer, PATIENCE};
 use common::{FakeFabricd, Guest, VM_STOP};
@@ -64,9 +64,13 @@ async fn host() -> Host {
 
 impl Host {
     fn command(&self) -> Command {
+        self.command_in(&self.bundle)
+    }
+
+    fn command_in(&self, bundle: &Bundle) -> Command {
         let mut command = Command::new(SHIM);
         command
-            .current_dir(&self.bundle.path)
+            .current_dir(&bundle.path)
             .env("FABRIC_DAEMON_SOCK", &self.fabricd.socket)
             .env("FABRIC_KERNEL_PATH", self.dir.path().join("vmlinux"))
             .env("FABRIC_GUEST_INIT_BIN", self.dir.path().join("init"))
@@ -79,7 +83,15 @@ impl Host {
 
     /// Run the shim as containerd does and return what it printed, which is only on standard output.
     async fn run(&self, id: &str, action: &[&str], stdin: &[u8]) -> Vec<u8> {
-        let mut command = self.command();
+        let output = self.output(&self.bundle, id, action, stdin).await;
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        assert_eq!(errors, "");
+        output.stdout
+    }
+
+    async fn output(&self, bundle: &Bundle, id: &str, action: &[&str], stdin: &[u8]) -> Output {
+        let mut command = self.command_in(bundle);
         command
             .args(["-namespace", "test-ns"])
             .args(["-address", "/run/containerd/containerd.sock"])
@@ -91,11 +103,7 @@ impl Host {
         input.write_all(stdin).await.expect("write stdin");
         drop(input);
         // The server it leaves behind must not hold the output open, or this never returns.
-        let output = soon(child.wait_with_output()).await.expect("output");
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{errors}");
-        assert_eq!(errors, "");
-        output.stdout
+        soon(child.wait_with_output()).await.expect("output")
     }
 
     fn params(&self, id: &str) -> Vec<u8> {
@@ -282,6 +290,52 @@ async fn delete_cleans_up_after_a_shim_that_was_killed() {
         assert!(!socket_of(&address).exists());
     }
     assert_eq!(host.fabricd.requests(VM_STOP).len(), 1);
+}
+
+/// Older versions of containerd run `start` for each container of a pod, and `delete` when one has failed.
+#[tokio::test]
+async fn the_containers_of_a_pod_have_one_shim() {
+    let mut host = host().await;
+    host.bundle.join_pod("box", &["pause"]);
+    let address = host.start().await;
+    let client = connect(&address).await;
+    host.run_task(&client).await;
+
+    let member = Bundle::named(host.dir.path(), "member");
+    member.join_pod("box", &["serve"]);
+    let started = host
+        .output(&member, "member", &["start"], &host.params("member"))
+        .await;
+    assert!(started.status.success());
+    let result = BootstrapResult::parse_from_bytes(&started.stdout).expect("decode");
+    assert_eq!(result.address, address);
+
+    // The socket and the microVM belong to the pod.
+    let bundle = member.path.display().to_string();
+    let deleted = host
+        .output(&member, "member", &["-bundle", &bundle, "delete"], b"")
+        .await;
+    assert!(deleted.status.success());
+    assert!(host.fabricd.is_running());
+    assert!(socket_of(&address).exists());
+    connect(&address)
+        .await
+        .connect(with_duration(PATIENCE), &api::ConnectRequest::new())
+        .await
+        .expect("the shim still answers");
+}
+
+#[tokio::test]
+async fn a_container_whose_pod_has_no_shim_gets_none() {
+    let host = host().await;
+    host.bundle.join_pod("gone", &["serve"]);
+    let output = host
+        .output(&host.bundle, "box", &["start"], &host.params("box"))
+        .await;
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("the sandbox 'gone'"), "{errors}");
+    assert!(!host.bundle.path.join("address").exists());
 }
 
 #[tokio::test]
