@@ -19,16 +19,17 @@ Public, independently published pure-Rust component repository for **[Fabric](ht
 | `FABRIC_KERNEL_PATH` | Kernel the microVMs boot, with virtio-vsock built in |
 | `FABRIC_GUEST_INIT_BIN` | Static `fabric-guest-init` binary |
 
-It speaks ttrpc with the protobuf messages of `containerd.task.v3.Task`, and of `v2` for older versions of containerd. Each task is one microVM that runs on a copy of the container's root filesystem in its own memory, so nothing the container writes reaches the snapshot.
+It speaks ttrpc with the protobuf messages of `containerd.task.v3.Task`, and of `v2` for older versions of containerd. Each task is one microVM that runs on a copy of the container's root filesystem in its own memory, so nothing the container writes reaches the snapshot. A process gets the user, groups, umask, resource limits, capabilities and environment its configuration asks for, and `kill` delivers any signal to it.
+
+This needs a `fabricd` and a `fabric-guest-init` that apply process state and deliver signals. The shim refuses to start a container with an older `fabricd`, which would run everything as root.
 
 The guest agent decides what a container can ask for. These are refused:
 
-- a user other than root
+- ambient capabilities for a user other than root, since the guest agent only takes capabilities away
 - bind mounts, host devices, hooks and namespaces to join, and with them pods created through the CRI
-- signals to an exec, and signals to the container other than those that ask it to end, which stop the microVM
 - overlay mounts whose options are longer than a memory page, which happens with many image layers
 - pausing, checkpoints, resource updates and statistics
 
-Capabilities, resource limits, seccomp profiles and similar settings have no effect inside the microVM. The shim names the ones it was given in containerd's log.
+Seccomp profiles, masked paths, `noNewPrivileges` and similar settings have no effect inside the microVM. The shim names the ones it was given in containerd's log.
 
-`fabricd` has no way to pass an environment to a streamed process, so one that has any is started through the image's own `env`. containerd sets at least `PATH` in most containers, and an image without an `env` program, such as one built from scratch, cannot start with it.
+`SIGKILL` for the container's own process stops its microVM. A signal sent with `--all` reaches the process group the process started in, not one that has moved to another group or session.
