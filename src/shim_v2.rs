@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use fabric_schema::exec::{DroppedCapabilities, SelfSyscallState, SignalState, StdioMode};
 use fabric_schema::lease::{Digest32, StackReleaseSpec};
 use fabric_traits::{
     ContainerRuntime, ExecProcessHandle, ExecSpec, FabricError, FabricResult, LoopbackScope,
@@ -53,6 +54,21 @@ impl BuildkitSecretSpec {
             ));
         }
         Ok(())
+    }
+}
+
+/// State of a process the container API starts by itself, which has no calling process to copy from: the usual umask, no limits or signal state, closed-off input and collected output.
+pub fn captured_process_state() -> SelfSyscallState {
+    SelfSyscallState {
+        umask: 0o022,
+        groups: Vec::new(),
+        signals: SignalState::default(),
+        rlimits: Vec::new(),
+        dropped_caps: DroppedCapabilities::default(),
+        foreground_pgid: None,
+        stdin: StdioMode::DevNull,
+        stdout: StdioMode::Capture,
+        stderr: StdioMode::Capture,
     }
 }
 

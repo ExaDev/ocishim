@@ -10,9 +10,9 @@ use fabric_schema::lease::{
 use fabric_schema::runtime::{ArtifactRoot, MediaType, RuntimeId};
 use fabric_traits::{ExecSpec, FabricError, LoopbackScope};
 use ocishim::{
-    BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest, FabricCniPlugin, FabricCsiPlugin,
-    FabricDaemonSetAdapter, FabricVirtualKubelet, InMemoryContainerRuntime, K8sNodeTopologyLabels,
-    K8sPodMicroVmBridge,
+    captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
+    FabricCniPlugin, FabricCsiPlugin, FabricDaemonSetAdapter, FabricVirtualKubelet,
+    InMemoryContainerRuntime, K8sNodeTopologyLabels, K8sPodMicroVmBridge,
 };
 
 fn host(b: u8) -> HostId {
@@ -89,6 +89,7 @@ async fn spike_s8_docker_sock_buildkit_tmpfs_merkle_commit_and_stack_bundle() {
                 pty: false,
                 memoize_hermetic: false,
                 trace: None,
+                state: captured_process_state(),
             },
         )
         .await
