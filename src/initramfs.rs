@@ -1,4 +1,4 @@
-//! Pure-Rust OCI tar.gz layer extractor -> deterministic `cpio` `newc` initramfs builder,
+//! Pure-Rust root filesystem reader (OCI tar.gz layers, or a directory) -> deterministic `cpio` `newc` initramfs builder,
 //! plus serial log framing decoder for `fabric-guest-init`'s `FABRIC_STDOUT:` / `FABRIC_STDERR:`
 //! / `FABRIC_EXIT:` lines.
 
@@ -219,69 +219,135 @@ fn write_cpio_entry(out: &mut Vec<u8>, ino: u32, name: &str, mode: u32, nlink: u
     pad4(out);
 }
 
-/// Build a deterministic `cpio` `newc` initramfs image from ordered OCI layer blobs (tar or
-/// tar.gz), embedding `guest_init_bin` at `/init` and any `run_spec` at [`GUEST_RUN_SPEC_PATH`].
+/// A container's root filesystem, held in memory.
+#[derive(Debug, Clone, Default)]
+pub struct Rootfs(BTreeMap<String, FsEntry>);
+
+impl Rootfs {
+    /// Apply ordered OCI layer blobs (tar or tar.gz).
+    pub fn from_layers(layer_blobs: &[Vec<u8>]) -> FabricResult<Self> {
+        let mut tree = BTreeMap::new();
+        for layer in layer_blobs {
+            apply_oci_layer(&mut tree, layer)?;
+        }
+        Ok(Self(tree))
+    }
+
+    /// Read the tree under `dir`, following no symbolic links in it.
+    ///
+    /// Devices, FIFOs and sockets are left out, as [`Self::from_layers`] leaves them out: the guest makes its own `/dev`. Owners are not kept, since an initramfs entry always belongs to root here.
+    #[cfg(unix)]
+    pub fn from_dir(dir: &std::path::Path) -> FabricResult<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let failed = |what: &str, path: &std::path::Path, e: std::io::Error| {
+            FabricError::Transport(format!("{what} '{}': {e}", path.display()))
+        };
+        let mut tree = BTreeMap::new();
+        let mut pending = vec![(dir.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| failed("read directory", &dir, e))? {
+                let entry = entry.map_err(|e| failed("read directory", &dir, e))?;
+                let path = entry.path();
+                let name = entry.file_name().into_string().map_err(|_| {
+                    FabricError::Unsupported(format!("the name '{}' is not UTF-8", path.display()))
+                })?;
+                let name = format!("{prefix}{name}");
+                let metadata = entry.metadata().map_err(|e| failed("stat", &path, e))?;
+                let mode = metadata.permissions().mode() & 0o7777;
+                if metadata.is_dir() {
+                    pending.push((path, format!("{name}/")));
+                    tree.insert(name, FsEntry::Dir { mode });
+                } else if metadata.is_symlink() {
+                    let target = std::fs::read_link(&path)
+                        .map_err(|e| failed("read link", &path, e))?
+                        .into_os_string()
+                        .into_vec();
+                    tree.insert(name, FsEntry::Symlink { mode, target });
+                } else if metadata.is_file() {
+                    let data = std::fs::read(&path).map_err(|e| failed("read", &path, e))?;
+                    tree.insert(name, FsEntry::File { mode, data });
+                }
+            }
+        }
+        Ok(Self(tree))
+    }
+
+    /// Build a deterministic `cpio` `newc` initramfs image, embedding `guest_init_bin` at `/init` and any `run_spec` at [`GUEST_RUN_SPEC_PATH`].
+    pub fn into_initramfs(
+        self,
+        guest_init_bin: &[u8],
+        run_spec: Option<&GuestRunSpec>,
+    ) -> FabricResult<Vec<u8>> {
+        if guest_init_bin.is_empty() {
+            return Err(FabricError::InvalidState(
+                "guest init binary is empty".into(),
+            ));
+        }
+        let Self(mut tree) = self;
+
+        // Standard mountpoint directories required by Linux PID 1.
+        for d in ["proc", "sys", "dev", "tmp", "run", "fabric"] {
+            tree.entry(d.to_string())
+                .or_insert(FsEntry::Dir { mode: 0o755 });
+        }
+        // Embed guest PID 1 at /init (overwrite any image /init).
+        tree.insert(
+            "init".to_string(),
+            FsEntry::File {
+                mode: 0o755,
+                data: guest_init_bin.to_vec(),
+            },
+        );
+        if let Some(run_spec) = run_spec {
+            let spec_rel = normalize_rel_path(GUEST_RUN_SPEC_PATH)
+                .ok_or_else(|| FabricError::InvalidState("invalid GUEST_RUN_SPEC_PATH".into()))?;
+            ensure_parent_dirs(&mut tree, &spec_rel);
+            let spec_json = serde_json::to_vec(run_spec)
+                .map_err(|e| FabricError::InvalidState(format!("serialize GuestRunSpec: {e}")))?;
+            tree.insert(
+                spec_rel,
+                FsEntry::File {
+                    mode: 0o644,
+                    data: spec_json,
+                },
+            );
+        }
+
+        let mut out = Vec::new();
+        let mut ino = 1u32;
+        for (name, entry) in &tree {
+            match entry {
+                FsEntry::Dir { mode } => {
+                    write_cpio_entry(&mut out, ino, name, S_IFDIR | (*mode & !S_IFMT), 2, &[]);
+                }
+                FsEntry::File { mode, data } => {
+                    if u32::try_from(data.len()).is_err() {
+                        return Err(FabricError::Unsupported(format!(
+                            "'{name}' is larger than an initramfs entry can be"
+                        )));
+                    }
+                    write_cpio_entry(&mut out, ino, name, S_IFREG | (*mode & !S_IFMT), 1, data);
+                }
+                FsEntry::Symlink { mode, target } => {
+                    write_cpio_entry(&mut out, ino, name, S_IFLNK | (*mode & !S_IFMT), 1, target);
+                }
+            }
+            ino = ino.saturating_add(1);
+        }
+        write_cpio_entry(&mut out, 0, "TRAILER!!!", 0, 1, &[]);
+        Ok(out)
+    }
+}
+
+/// [`Rootfs::from_layers`] and [`Rootfs::into_initramfs`] in one step.
 pub fn build_oci_initramfs(
     layer_blobs: &[Vec<u8>],
     guest_init_bin: &[u8],
     run_spec: Option<&GuestRunSpec>,
 ) -> FabricResult<Vec<u8>> {
-    if guest_init_bin.is_empty() {
-        return Err(FabricError::InvalidState(
-            "guest init binary is empty".into(),
-        ));
-    }
-    let mut tree: BTreeMap<String, FsEntry> = BTreeMap::new();
-    for layer in layer_blobs {
-        apply_oci_layer(&mut tree, layer)?;
-    }
-
-    // Standard mountpoint directories required by Linux PID 1.
-    for d in ["proc", "sys", "dev", "tmp", "run", "fabric"] {
-        tree.entry(d.to_string())
-            .or_insert(FsEntry::Dir { mode: 0o755 });
-    }
-    // Embed guest PID 1 at /init (overwrite any image /init).
-    tree.insert(
-        "init".to_string(),
-        FsEntry::File {
-            mode: 0o755,
-            data: guest_init_bin.to_vec(),
-        },
-    );
-    if let Some(run_spec) = run_spec {
-        let spec_rel = normalize_rel_path(GUEST_RUN_SPEC_PATH)
-            .ok_or_else(|| FabricError::InvalidState("invalid GUEST_RUN_SPEC_PATH".into()))?;
-        ensure_parent_dirs(&mut tree, &spec_rel);
-        let spec_json = serde_json::to_vec(run_spec)
-            .map_err(|e| FabricError::InvalidState(format!("serialize GuestRunSpec: {e}")))?;
-        tree.insert(
-            spec_rel,
-            FsEntry::File {
-                mode: 0o644,
-                data: spec_json,
-            },
-        );
-    }
-
-    let mut out = Vec::new();
-    let mut ino = 1u32;
-    for (name, entry) in &tree {
-        match entry {
-            FsEntry::Dir { mode } => {
-                write_cpio_entry(&mut out, ino, name, S_IFDIR | (*mode & !S_IFMT), 2, &[]);
-            }
-            FsEntry::File { mode, data } => {
-                write_cpio_entry(&mut out, ino, name, S_IFREG | (*mode & !S_IFMT), 1, data);
-            }
-            FsEntry::Symlink { mode, target } => {
-                write_cpio_entry(&mut out, ino, name, S_IFLNK | (*mode & !S_IFMT), 1, target);
-            }
-        }
-        ino = ino.saturating_add(1);
-    }
-    write_cpio_entry(&mut out, 0, "TRAILER!!!", 0, 1, &[]);
-    Ok(out)
+    Rootfs::from_layers(layer_blobs)?.into_initramfs(guest_init_bin, run_spec)
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -399,6 +465,53 @@ mod tests {
             .any(|w| w == b"\x7fELFinit"));
         assert!(!cpio.windows(b"etc/old\0".len()).any(|w| w == b"etc/old\0"));
         assert!(cpio.windows(b"etc/new\0".len()).any(|w| w == b"etc/new\0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_and_a_layer_with_the_same_files_make_the_same_initramfs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootfs");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/tool"), b"tool").unwrap();
+        // Links lead out of the tree and round in a circle, so following either would fail or change the result.
+        symlink("/etc/hostname", root.join("bin/outside")).unwrap();
+        symlink("..", root.join("bin/up")).unwrap();
+        for (path, mode) in [("bin", 0o755), ("bin/tool", 0o4755)] {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join(path), permissions).unwrap();
+        }
+        let link_mode = std::fs::symlink_metadata(root.join("bin/up"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        let mut from_dir = Rootfs::from_dir(&root).unwrap();
+        // A symbolic link's own mode means nothing and differs between hosts.
+        for entry in from_dir.0.values_mut() {
+            if let FsEntry::Symlink { mode, .. } = entry {
+                assert_eq!(*mode, link_mode);
+                *mode = 0o777;
+            }
+        }
+        let layer = make_tar_gz(&[
+            ("bin", EntryType::Directory, 0o755, &[], None),
+            ("bin/tool", EntryType::Regular, 0o4755, b"tool", None),
+            (
+                "bin/outside",
+                EntryType::Symlink,
+                0o777,
+                &[],
+                Some("/etc/hostname"),
+            ),
+            ("bin/up", EntryType::Symlink, 0o777, &[], Some("..")),
+        ]);
+        assert_eq!(
+            from_dir.into_initramfs(b"init", None).unwrap(),
+            build_oci_initramfs(&[layer], b"init", None).unwrap()
+        );
     }
 
     #[test]

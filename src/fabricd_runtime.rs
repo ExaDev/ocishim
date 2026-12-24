@@ -27,7 +27,7 @@ use crate::guest_exec::{
     environment, read_frame, route, with_environment, write_frame, ExecOutput, ExecProcess,
     ExecRoute, ExecSession, TerminalSize,
 };
-use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput};
+use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
 
 /// Subset of `fabric_node::daemon::DaemonControlReq` matching its exact CBOR variant indices.
@@ -490,31 +490,62 @@ impl FabricDaemonRuntime {
         }
     }
 
-    /// Stop the microVM of a container or pod and drop what was started in it. Does nothing when there is none.
+    /// Boot a pod on a root filesystem that is already unpacked, instead of on an image this runtime pulled.
+    pub async fn create_pod_from_rootfs(
+        &self,
+        pod_id: &str,
+        rootfs: Rootfs,
+    ) -> FabricResult<RuntimeHandle> {
+        let (kernel, guest_init_bin) = self.boot_files()?;
+        let initrd = rootfs.into_initramfs(&guest_init_bin, None)?;
+        self.boot_pod(pod_id, kernel, &initrd).await
+    }
+
+    /// Stop the microVM of a container or pod and drop what was started in it. Does nothing when there is none, and leaves it to be stopped again when `fabricd` could not.
     pub async fn stop_container_vm(&self, container_id: &str) -> FabricResult<()> {
         let vm = {
             let mut live = self.live.lock().await;
             live.execs.retain(|_, (pod_id, _)| pod_id != container_id);
             live.vms.remove(container_id)
         };
-        let Some(LiveVm {
-            vm_id_hex,
-            initrd_path,
-        }) = vm
-        else {
+        let Some(vm) = vm else {
             return Ok(());
         };
-        let stopped = match self.rpc(&WireReq::VmStop { vm_id_hex }).await? {
+        if let Err(e) = self.vm_stop(&vm.vm_id_hex).await {
+            self.live
+                .lock()
+                .await
+                .vms
+                .insert(container_id.to_string(), vm);
+            return Err(e);
+        }
+        std::fs::remove_file(&vm.initrd_path).map_err(|e| {
+            FabricError::Transport(format!("remove initrd '{}': {e}", vm.initrd_path.display()))
+        })
+    }
+
+    /// Stop a microVM by its id, whoever booted it. Does nothing when `fabricd` no longer has it.
+    pub async fn stop_vm_by_id(&self, vm_id_hex: &str) -> FabricResult<()> {
+        let vms = self.list_vms().await?;
+        if vms.iter().any(|vm| vm.vm_id_hex == vm_id_hex) {
+            self.vm_stop(vm_id_hex).await?;
+        }
+        Ok(())
+    }
+
+    async fn vm_stop(&self, vm_id_hex: &str) -> FabricResult<()> {
+        let request = WireReq::VmStop {
+            vm_id_hex: vm_id_hex.to_string(),
+        };
+        match self.rpc(&request).await? {
             WireResp::Ack => Ok(()),
-            WireResp::Error { message } => Err(FabricError::Transport(message)),
+            WireResp::Error { message } => {
+                Err(FabricError::Transport(format!("fabricd VmStop: {message}")))
+            }
             other => Err(FabricError::InvalidState(format!(
                 "unexpected VmStop response: {other:?}"
             ))),
-        };
-        std::fs::remove_file(&initrd_path).map_err(|e| {
-            FabricError::Transport(format!("remove initrd '{}': {e}", initrd_path.display()))
-        })?;
-        stopped
+        }
     }
 
     /// Hand over a process started by `exec()`. Each one can be taken once, until its pod stops.
@@ -553,7 +584,8 @@ impl FabricDaemonRuntime {
         }
     }
 
-    async fn vm_of(&self, pod_id: &str) -> FabricResult<String> {
+    /// The id `fabricd` gave the microVM of a pod.
+    pub async fn vm_of(&self, pod_id: &str) -> FabricResult<String> {
         self.live
             .lock()
             .await
@@ -630,7 +662,7 @@ impl FabricDaemonRuntime {
                 // fabricd adds the console of the runtime it picks and the guest agent's mode.
                 cmdline: "panic=-1".into(),
                 vcpus: self.cfg.vcpus,
-                memory_bytes: self.cfg.memory_bytes,
+                memory_bytes: self.cfg.memory_bytes + unpacking_bytes(initrd),
                 runtime_id: Some(self.cfg.runtime_id.clone()),
                 workspace_dir: None,
                 enable_rosetta: false,
@@ -711,6 +743,13 @@ impl FabricDaemonRuntime {
         })?;
         Ok((kernel, guest_init_bin))
     }
+}
+
+/// The memory a guest needs, besides what it runs in, to start from `initrd`: while it unpacks one it holds the archive and the files, and the files stay.
+fn unpacking_bytes(initrd: &[u8]) -> u64 {
+    // Guest memory is backed by huge pages of this size on both architectures.
+    const PAGE: usize = 2 << 20;
+    (2 * initrd.len().next_multiple_of(PAGE)) as u64
 }
 
 /// Parameters for running a container command inside a live microVM.
