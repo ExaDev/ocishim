@@ -209,10 +209,22 @@ pub enum Place {
     Pod { sandbox: String },
 }
 
+/// The PID namespace of a container. An exec has that of its container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pids {
+    /// That of the microVM, which stands for the host.
+    Guest,
+    /// One of its own.
+    Own,
+    /// That of the sandbox of its pod.
+    Sandbox,
+}
+
 /// A container's configuration, checked.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Container {
     pub place: Place,
+    pub pids: Pids,
     pub command: Command,
     /// Where the container's root filesystem is, or is to be mounted.
     pub root: PathBuf,
@@ -222,7 +234,7 @@ pub struct Container {
 
 /// Read and check the `config.json` in `bundle`, which is that of the container `id`.
 ///
-/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or, outside a pod, a namespace to join.
+/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or a namespace to join, except those of its pod and, for a sandbox, the ones that are not a PID namespace.
 pub fn load_container(bundle: &Path, id: &str) -> Result<Container, Status> {
     container(bundle, id, load(bundle)?)
 }
@@ -297,11 +309,22 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     if config.hostname.is_some_and(|name| !name.is_empty()) {
         not_applied.push("hostname".into());
     }
+    let mut pids = Pids::Guest;
     if let Some(linux) = config.linux {
         for Namespace { r#type, path } in &linux.namespaces {
+            let is_pid = r#type == "pid";
+            if is_pid {
+                pids = if path.is_empty() {
+                    Pids::Own
+                } else {
+                    Pids::Sandbox
+                };
+            }
             let applies = match &place {
-                Place::Alone if path.is_empty() => true,
-                Place::Alone => {
+                Place::Alone | Place::Sandbox if path.is_empty() => true,
+                // One that is there already is the pod's network namespace on the host.
+                Place::Sandbox if !is_pid => false,
+                Place::Alone | Place::Sandbox => {
                     return Err(Status::new(
                         Code::Unimplemented,
                         format!(
@@ -309,10 +332,8 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
                         ),
                     ))
                 }
-                // One that is there already is the pod's network namespace on the host.
-                Place::Sandbox => path.is_empty(),
-                // It has the namespaces of the sandbox, so none that is new, except that its files are its own.
-                Place::Pod { .. } => !path.is_empty() || r#type == "mount",
+                // The path names a process of the shim's, whichever container it is that containerd means, so it is taken to be the sandbox. Apart from its files and processes it has nothing of its own.
+                Place::Pod { .. } => !path.is_empty() || is_pid || r#type == "mount",
             };
             if !applies {
                 not_applied.push(format!("linux.namespaces.{type}"));
@@ -330,6 +351,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     }
     Ok(Container {
         place,
+        pids,
         command,
         root: bundle.join(root.path),
         not_applied,
@@ -532,7 +554,7 @@ mod tests {
     #[test]
     fn a_plain_container_is_read_and_what_does_not_apply_is_named() {
         let container = check(|_| {}).unwrap();
-        assert_eq!(container.place, Place::Alone);
+        assert_eq!((container.place, container.pids), (Place::Alone, Pids::Own));
         assert_eq!(container.root, Path::new("/bundle/rootfs"));
         assert_eq!(
             container.command,
@@ -603,7 +625,7 @@ mod tests {
     #[test]
     fn what_the_container_cannot_do_without_is_refused() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 6] = [
+        let cases: [(&str, Change); 8] = [
             ("ambient capabilities of a user", |c| {
                 c["process"]["user"]["uid"] = json!(1000);
                 c["process"]["capabilities"]["ambient"] = json!(["CAP_NET_BIND_SERVICE"]);
@@ -621,6 +643,13 @@ mod tests {
             ("namespace", |c| {
                 c["linux"]["namespaces"] = json!([{"type": "network", "path": "/run/netns/a"}]);
             }),
+            ("PID namespace", |c| {
+                c["linux"]["namespaces"] = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+            }),
+            ("PID namespace of a sandbox", |c| {
+                c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "box"});
+                c["linux"]["namespaces"] = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+            }),
             ("device", |c| {
                 c["linux"]["devices"] = json!([{"path": "/dev/fuse", "type": "c"}]);
             }),
@@ -635,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn the_namespaces_of_a_pod_are_those_of_its_sandbox() {
+    fn a_container_of_a_pod_shares_the_namespaces_it_names() {
         let place = |sandbox: &str, namespaces: Value| {
             let container = check(|c| {
                 c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": sandbox});
@@ -643,21 +672,35 @@ mod tests {
                 c["process"]["noNewPrivileges"] = json!(false);
             })
             .unwrap();
-            (container.place, container.not_applied)
+            (container.place, container.pids, container.not_applied)
         };
         let network = json!({"type": "network", "path": "/run/netns/a"});
         assert_eq!(
             place("box", json!([{"type": "pid"}, network])),
-            (Place::Sandbox, vec!["linux.namespaces.network".into()])
+            (
+                Place::Sandbox,
+                Pids::Own,
+                vec!["linux.namespaces.network".into()]
+            )
+        );
+        let pod = Place::Pod {
+            sandbox: "pod".into(),
+        };
+        assert_eq!(
+            place(
+                "pod",
+                json!([{"type": "pid"}, {"type": "mount"}, {"type": "ipc"}, network])
+            ),
+            (pod.clone(), Pids::Own, vec!["linux.namespaces.ipc".into()])
         );
         assert_eq!(
-            place("pod", json!([{"type": "pid"}, {"type": "mount"}, network])),
-            (
-                Place::Pod {
-                    sandbox: "pod".into()
-                },
-                vec!["linux.namespaces.pid".into()]
-            )
+            place("pod", json!([{"type": "pid", "path": "/proc/1/ns/pid"}])),
+            (pod.clone(), Pids::Sandbox, vec![])
+        );
+        assert_eq!(place("pod", json!([])), (pod, Pids::Guest, vec![]));
+        assert_eq!(
+            place("box", json!([])),
+            (Place::Sandbox, Pids::Guest, vec![])
         );
         let mounted = check(|c| {
             c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
