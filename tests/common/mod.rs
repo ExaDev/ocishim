@@ -16,9 +16,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
+// The request indices, read from `DaemonControlReq` in `fabric-node/src/daemon.rs` and never from the crate under test.
 pub const VM_BOOT: u32 = 7;
 pub const VM_LIST: u32 = 8;
+pub const VM_SNAPSHOT: u32 = 9;
 pub const VM_STOP: u32 = 10;
+pub const VM_WAIT: u32 = 16;
 pub const VM_BOOT_INTERACTIVE: u32 = 17;
 pub const VM_EXEC: u32 = 18;
 pub const VM_SHELL: u32 = 19;
@@ -27,10 +30,26 @@ const ACK: u32 = 6;
 const ERROR: u32 = 7;
 const VM_INFO: u32 = 8;
 const VM_LIST_REPLY: u32 = 9;
+const VM_SNAPSHOTTED: u32 = 10;
+const VM_OUTPUT: u32 = 16;
 const GUEST_EXEC: u32 = 18;
 const STREAM_READY: u32 = 19;
 
 pub const VM_ID: &str = "0a0b0c0d0e0f00010203040506070809";
+
+/// The root a snapshot of the microVM has.
+pub const SNAPSHOT_ROOT: [u8; 32] = [0x5a; 32];
+
+/// How the daemon answers `VmWait`.
+#[derive(Clone)]
+pub enum Wait {
+    /// The guest powered off, and this is what it wrote to its serial console.
+    Exited(String),
+    /// The time ran out first, with what the console held by then.
+    TimedOut(String),
+    /// The daemon refuses the request.
+    Refuse(&'static str),
+}
 
 /// One decoded CBOR value, as much of the model as the control protocol uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +134,9 @@ struct Daemon {
     /// Whether the microVM runs. A shell ends when it stops.
     running: watch::Sender<bool>,
     refuse_stop: Mutex<bool>,
+    wait: Mutex<Wait>,
+    /// The initramfs of each `VmBoot`, read when the request arrives: the runtime removes the file once the run is over.
+    boot_initrds: Mutex<Vec<Vec<u8>>>,
 }
 
 pub struct FakeFabricd {
@@ -132,6 +154,8 @@ impl FakeFabricd {
             requests: Mutex::default(),
             running: watch::Sender::new(false),
             refuse_stop: Mutex::new(false),
+            wait: Mutex::new(Wait::Exited(String::new())),
+            boot_initrds: Mutex::default(),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -159,6 +183,16 @@ impl FakeFabricd {
 
     pub fn is_running(&self) -> bool {
         *self.daemon.running.borrow()
+    }
+
+    /// What to answer `VmWait` with.
+    pub fn set_wait(&self, wait: Wait) {
+        *self.daemon.wait.lock().expect("wait") = wait;
+    }
+
+    /// The initramfs files the `VmBoot` requests named, as they were when each arrived.
+    pub fn boot_initrds(&self) -> Vec<Vec<u8>> {
+        self.daemon.boot_initrds.lock().expect("initrds").clone()
     }
 
     /// Whether to answer `VmStop` with an error and leave the microVM running.
@@ -246,7 +280,14 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
             .expect("request log")
             .push(request.clone());
         match op {
-            VM_BOOT_INTERACTIVE => {
+            VM_BOOT | VM_BOOT_INTERACTIVE => {
+                if op == VM_BOOT {
+                    let Value::Text(initrd) = request.field(1) else {
+                        panic!("VmBoot without an initrd in {request:?}");
+                    };
+                    let initrd = std::fs::read(initrd).expect("the initrd exists at boot");
+                    daemon.boot_initrds.lock().expect("initrds").push(initrd);
+                }
                 daemon.running.send_replace(true);
                 write_frame(&mut stream, &variant(VM_INFO, 1, vm_info)).await;
             }
@@ -258,6 +299,32 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                         vm_info(e);
                     }
                 });
+                write_frame(&mut stream, &reply).await;
+            }
+            VM_SNAPSHOT => {
+                let reply = if *daemon.running.borrow() {
+                    variant(VM_SNAPSHOTTED, 2, |e| {
+                        e.str(VM_ID).expect("vec");
+                        e.bytes(&SNAPSHOT_ROOT).expect("vec");
+                    })
+                } else {
+                    error("no such microVM")
+                };
+                write_frame(&mut stream, &reply).await;
+            }
+            VM_WAIT => {
+                let wait = daemon.wait.lock().expect("wait").clone();
+                let output = |exited: bool, serial: &str| {
+                    variant(VM_OUTPUT, 2, |e| {
+                        e.bool(exited).expect("vec");
+                        e.str(serial).expect("vec");
+                    })
+                };
+                let reply = match wait {
+                    Wait::Exited(serial) => output(true, &serial),
+                    Wait::TimedOut(serial) => output(false, &serial),
+                    Wait::Refuse(message) => error(message),
+                };
                 write_frame(&mut stream, &reply).await;
             }
             VM_STOP => {

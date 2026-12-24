@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
-//! Pod boot and `exec()` of the `fabricd` runtime, against a control socket that checks the wire form.
+//! Pod boot, `exec()`, `docker run` and `docker commit` of the `fabricd` runtime, against a control socket that checks the wire form.
 
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use common::{
-    text, texts, FakeFabricd, Guest, Value, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL, VM_STOP,
+    text, texts, FakeFabricd, Guest, Value, Wait, SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE,
+    VM_EXEC, VM_ID, VM_SHELL, VM_SNAPSHOT, VM_STOP, VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
@@ -17,7 +19,7 @@ use fabric_schema::runtime::ArtifactRoot;
 use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, LoopbackScope};
 use ocishim::{
     captured_process_state, ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig,
-    FabricDaemonRuntime, MockOciRegistryServer, OciPullPolicy, OciRegistryClient,
+    FabricDaemonRuntime, MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec,
 };
 
 const KERNEL: &[u8] = b"kernel";
@@ -62,6 +64,11 @@ async fn host(guest: Guest) -> Host {
     cfg.guest_init_path = Some(dir.path().join("init"));
     cfg.registry_endpoint = Some(registry.endpoint());
     cfg.work_dir = dir.path().join("work");
+    // Literals the requests are compared with, whatever the machine the tests run on.
+    cfg.runtime_id = "core.kvm".into();
+    cfg.target_arch = "amd64".into();
+    cfg.vcpus = 3;
+    cfg.memory_bytes = 128 << 20;
     let runtime = FabricDaemonRuntime::new(cfg);
     Host {
         dir,
@@ -137,6 +144,19 @@ async fn a_pod_boots_with_a_guest_agent_and_its_image() {
         !cmdline.contains("console="),
         "fabricd knows its runtime's console: {cmdline}"
     );
+    assert_eq!(
+        boot.fields.len(),
+        8,
+        "the optional fields 8 to 12 are left out"
+    );
+    assert_eq!(boot.field(3), &Value::Int(3), "vcpus");
+    assert!(
+        initrd.len() < (2 << 20),
+        "one huge page of archive, and one for what it unpacks to, come with the 128 MiB"
+    );
+    assert_eq!(boot.field(4), &Value::Int(132 << 20), "memory in bytes");
+    assert_eq!(boot.field(5), &text("core.kvm"), "runtime id");
+    assert_eq!(boot.field(6), &Value::Null, "workspace directory");
     assert_eq!(boot.field(7), &Value::Bool(false), "rosetta");
     assert_eq!(
         boot.field(9),
@@ -503,4 +523,162 @@ async fn what_fabricd_cannot_do_is_unsupported() {
         let err = result.expect_err(what);
         assert!(matches!(err, FabricError::Unsupported(_)), "{what}: {err}");
     }
+}
+
+/// The console `fabric-guest-init` writes: framed lines, with kernel messages between them.
+const SERIAL: &str = "booting\r\nFABRIC_GUEST_INIT_READY\r\nFABRIC_STDOUT:68656c6c6f0a\r\n[0.1] FABRIC_STDERR:6f6f70730a\r\nFABRIC_EXIT:7\r\n";
+
+fn run(timeout: Duration) -> RunCommandSpec {
+    RunCommandSpec {
+        container_id: "run-1".into(),
+        image_ref: "app:v1".into(),
+        entrypoint_override: Some(vec!["/bin/app".into()]),
+        cmd_override: Some(vec!["serve".into(), "--now".into()]),
+        env_override: vec![("MODE".into(), "test".into())],
+        cwd_override: Some("/srv".into()),
+        target_arch: None,
+        timeout,
+    }
+}
+
+/// `docker run` boots with `VmBoot`, waits with `VmWait` and then stops the microVM.
+#[tokio::test]
+async fn a_container_command_runs_through_vm_boot_and_vm_wait() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd.set_wait(Wait::Exited(SERIAL.into()));
+
+    let out = host
+        .runtime
+        .run_container_command(run(Duration::from_millis(1500)))
+        .await
+        .expect("run");
+    assert_eq!(out.stdout, b"hello\n");
+    assert_eq!(out.stderr, b"oops\n");
+    assert_eq!(out.exit_code, Some(7));
+
+    assert!(host.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
+    let [boot] = host.fabricd.requests(VM_BOOT).try_into().expect("one boot");
+    assert_eq!(boot.fields.len(), 6, "VmBoot has six fields");
+    assert_eq!(
+        boot.field(0),
+        &text(&host.dir.path().join("vmlinux").display().to_string())
+    );
+    let Value::Text(initrd_path) = boot.field(1) else {
+        panic!("no initrd in {boot:?}");
+    };
+    assert!(initrd_path.starts_with(&host.dir.path().join("work").display().to_string()));
+    assert_eq!(
+        boot.field(2),
+        &text("console=ttyS0 panic=-1 fabric.run=/fabric/run.json")
+    );
+    assert_eq!(boot.field(3), &Value::Int(3), "vcpus");
+    assert_eq!(
+        boot.field(4),
+        &Value::Int(128 << 20),
+        "memory in bytes, with nothing added for unpacking"
+    );
+    assert_eq!(boot.field(5), &text("core.kvm"), "runtime id");
+
+    let [initrd] = host.fabricd.boot_initrds().try_into().expect("one initrd");
+    assert!(contains(&initrd, b"fabric/run.json"));
+    assert!(contains(&initrd, br#""argv":["/bin/app","serve","--now"]"#));
+    assert!(contains(&initrd, br#"["MODE","test"]"#));
+    assert!(contains(&initrd, br#""cwd":"/srv""#));
+
+    let [wait] = host.fabricd.requests(VM_WAIT).try_into().expect("one wait");
+    assert_eq!(wait.fields, [text(VM_ID), Value::Int(1500)]);
+
+    let [stop] = host.fabricd.requests(VM_STOP).try_into().expect("one stop");
+    assert_eq!(stop.fields, [text(VM_ID)]);
+    assert!(!host.fabricd.is_running());
+    assert_eq!(work_files(&host), 0, "the initrd goes with the run");
+}
+
+#[tokio::test]
+async fn a_container_command_that_outlives_its_time_is_stopped() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd
+        .set_wait(Wait::TimedOut("FABRIC_GUEST_INIT_READY\r\n".into()));
+
+    let err = host
+        .runtime
+        .run_container_command(run(Duration::from_millis(250)))
+        .await
+        .expect_err("no exit before the time ran out");
+    assert!(
+        matches!(&err, FabricError::Transport(m) if m.contains("timed out after 250 ms")),
+        "{err}"
+    );
+    let [wait] = host.fabricd.requests(VM_WAIT).try_into().expect("one wait");
+    assert_eq!(wait.fields, [text(VM_ID), Value::Int(250)]);
+    assert_eq!(host.fabricd.requests(VM_STOP).len(), 1);
+    assert!(!host.fabricd.is_running());
+    assert_eq!(work_files(&host), 0);
+}
+
+#[tokio::test]
+async fn a_microvm_that_powers_off_without_an_exit_status_is_an_error() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd
+        .set_wait(Wait::Exited("FABRIC_STDOUT:6869\r\n".into()));
+    let err = host
+        .runtime
+        .run_container_command(run(Duration::from_secs(1)))
+        .await
+        .expect_err("the status is missing");
+    assert!(
+        matches!(&err, FabricError::Transport(m) if m.contains("FABRIC_EXIT")),
+        "{err}"
+    );
+    assert!(!host.fabricd.is_running());
+    assert_eq!(work_files(&host), 0);
+}
+
+#[tokio::test]
+async fn a_refusal_to_wait_reaches_the_caller_and_the_microvm_is_stopped() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd.set_wait(Wait::Refuse("no such microVM"));
+    let err = host
+        .runtime
+        .run_container_command(run(Duration::from_secs(1)))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&err, FabricError::Transport(m) if m.contains("VmWait") && m.contains("no such microVM")),
+        "{err}"
+    );
+    assert_eq!(host.fabricd.requests(VM_STOP).len(), 1);
+    assert_eq!(work_files(&host), 0);
+}
+
+/// `docker commit` is `VmSnapshot`, and each commit of a pod has a name of its own.
+#[tokio::test]
+async fn a_commit_snapshots_the_microvm() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+
+    let root = host.runtime.commit_merkle("pod-1").await.expect("commit");
+    assert_eq!(root.0, SNAPSHOT_ROOT);
+    host.runtime.commit_merkle("pod-1").await.expect("commit");
+
+    let snapshots = host.fabricd.requests(VM_SNAPSHOT);
+    let fields: Vec<_> = snapshots.iter().map(|s| s.fields.clone()).collect();
+    assert_eq!(
+        fields,
+        [
+            [text(VM_ID), text("commit-1")],
+            [text(VM_ID), text("commit-2")]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_commit_needs_a_pod() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    let err = host
+        .runtime
+        .commit_merkle("pod-1")
+        .await
+        .expect_err("no microVM");
+    assert!(matches!(err, FabricError::NotFound(_)), "{err}");
+    assert!(host.fabricd.requests(VM_SNAPSHOT).is_empty());
 }
