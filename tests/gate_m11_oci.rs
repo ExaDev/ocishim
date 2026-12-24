@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Contract tests for M11 (B5): mock HTTP OCI Registry (cosign + EROFS/eStargz), AF_UNIX
-//! docker.sock HTTP against `InMemoryContainerRuntime`, AF_UNIX ttrpc containerd-shim-fabric-v2,
-//! and macOS DOCKER_HOST routing. The Kubernetes binaries and Pod migration are in `gate_m11_k8s.rs`.
+//! docker.sock HTTP against `InMemoryContainerRuntime`, and macOS DOCKER_HOST routing. The Kubernetes binaries and Pod migration are in `gate_m11_k8s.rs`, and the containerd shim in `shim_task.rs` and `shim_launch.rs`.
 //!
 //! Real live microVM (`/dev/kvm`, `core.vz`), real network Docker Hub pull, and live `k3s`
 //! server checks live in `tests/gate_m11_live.rs` (ignored by default, gated by env vars).
@@ -16,13 +15,12 @@ use ocishim::{
     ContainerdShimFabricV2, DockerBuildBody, DockerBuildResponse, DockerBuildRouter,
     DockerCommitResponse, DockerCreateBody, DockerCreateResponse, DockerExecutionRoute,
     DockerSockServer, DockerUnixClient, HostRuntimeCapabilities, InMemoryContainerRuntime,
-    MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RemoteFleetPeer, TtrpcTaskClient,
-    TtrpcTaskRequest, TtrpcTaskServer,
+    MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RemoteFleetPeer,
 };
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn gate_m11_1_live_oci_registry_cosign_estargz_docker_sock_and_ttrpc() {
+async fn gate_m11_1_live_oci_registry_cosign_estargz_and_docker_sock() {
     // 1. Live HTTP/1.1 OCI Distribution v2 pull + Ed25519 cosign verification + EROFS/eStargz TOC
     let registry = MockOciRegistryServer::start()
         .await
@@ -200,77 +198,6 @@ async fn gate_m11_1_live_oci_registry_cosign_estargz_docker_sock_and_ttrpc() {
     assert_eq!(st, 200);
     let built: DockerBuildResponse = serde_json::from_slice(&body).unwrap();
     assert!(built.secrets_isolated_tmpfs);
-
-    // 3. Live AF_UNIX framed binary ttrpc containerd-shim-fabric-v2 round-trip
-    let ttrpc_sock = tmp.path().join("shim.ttrpc.sock");
-    let _ttrpc = TtrpcTaskServer::bind(&ttrpc_sock, Arc::clone(&shim))
-        .await
-        .expect("bind ttrpc");
-    let tcli = TtrpcTaskClient::new(&ttrpc_sock);
-
-    let r1 = tcli
-        .call(
-            1,
-            &TtrpcTaskRequest {
-                method: "Create".into(),
-                container_id: "shim-task-1".into(),
-                image_ref: Some("exadev/alpine:3.20".into()),
-                argv: Vec::new(),
-                signal: None,
-            },
-        )
-        .await
-        .expect("ttrpc Create");
-    assert!(r1.ok);
-    assert_eq!(r1.status, "CREATED");
-    assert!(r1.wg_vip.is_some());
-
-    let r2 = tcli
-        .call(
-            2,
-            &TtrpcTaskRequest {
-                method: "Start".into(),
-                container_id: "shim-task-1".into(),
-                image_ref: None,
-                argv: Vec::new(),
-                signal: None,
-            },
-        )
-        .await
-        .expect("ttrpc Start");
-    assert!(r2.ok);
-    assert_eq!(r2.status, "RUNNING");
-
-    let r3 = tcli
-        .call(
-            3,
-            &TtrpcTaskRequest {
-                method: "Exec".into(),
-                container_id: "shim-task-1".into(),
-                image_ref: None,
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
-                signal: None,
-            },
-        )
-        .await
-        .expect("ttrpc Exec");
-    assert!(r3.ok);
-
-    let r4 = tcli
-        .call(
-            4,
-            &TtrpcTaskRequest {
-                method: "Delete".into(),
-                container_id: "shim-task-1".into(),
-                image_ref: None,
-                argv: Vec::new(),
-                signal: None,
-            },
-        )
-        .await
-        .expect("ttrpc Delete");
-    assert!(r4.ok);
-    assert_eq!(r4.status, "DELETED");
 }
 
 #[tokio::test]

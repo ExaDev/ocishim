@@ -1,15 +1,11 @@
 #![forbid(unsafe_code)]
-//! `containerd-shim-fabric-v2` executable serving framed `ttrpc` over `AF_UNIX`, backed by
-//! `fabricd` (`FabricDaemonRuntime`) rather than `InMemoryContainerRuntime`.
+//! The program containerd starts for the runtime `io.containerd.fabric.v2`. It runs each task as a microVM of `fabricd`.
 
 use std::process::ExitCode;
 
 #[cfg(unix)]
-mod unix;
-
-#[cfg(unix)]
 fn main() -> ExitCode {
-    unix::main()
+    ocishim::containerd::launch::main()
 }
 
 /// containerd starts and calls this shim over an `AF_UNIX` socket, which the async runtime offers on Unix hosts only.

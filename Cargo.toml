@@ -16,16 +16,26 @@ clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 minicbor = { version = "2", features = ["alloc", "derive"] }
+prost = "0.14.6"
+prost-types = "0.14.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "mount", "param"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+containerd-shim-protos = { version = "0.12.0", features = ["async"] }
+ttrpc = { version = "0.10.1", features = ["async"] }
 
 [lints.rust]
 unsafe_code = "forbid"

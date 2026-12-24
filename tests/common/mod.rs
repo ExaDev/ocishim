@@ -5,6 +5,8 @@
 // Each test binary compiles this module and uses its own part of it.
 #![allow(dead_code)]
 
+pub mod task;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -12,8 +14,10 @@ use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 
 pub const VM_BOOT: u32 = 7;
+pub const VM_LIST: u32 = 8;
 pub const VM_STOP: u32 = 10;
 pub const VM_BOOT_INTERACTIVE: u32 = 17;
 pub const VM_EXEC: u32 = 18;
@@ -22,6 +26,7 @@ pub const VM_SHELL: u32 = 19;
 const ACK: u32 = 6;
 const ERROR: u32 = 7;
 const VM_INFO: u32 = 8;
+const VM_LIST_REPLY: u32 = 9;
 const GUEST_EXEC: u32 = 18;
 const STREAM_READY: u32 = 19;
 
@@ -97,11 +102,24 @@ pub enum Guest {
     Refuse(&'static str),
     /// Accept a `VmShell` and end the stream without an exit status, as a guest that dies does.
     Vanish,
+    /// Run a `VmShell` that says nothing and does not end by itself.
+    Stay,
+    /// Choose by the arguments of a `VmShell`, without the `env` that sets its environment.
+    Choose(fn(&[String]) -> Guest),
+}
+
+/// What the daemon remembers between connections.
+struct Daemon {
+    guest: Guest,
+    requests: Mutex<Vec<Request>>,
+    /// Whether the microVM runs. A shell ends when it stops.
+    running: watch::Sender<bool>,
+    refuse_stop: Mutex<bool>,
 }
 
 pub struct FakeFabricd {
     pub socket: PathBuf,
-    requests: Arc<Mutex<Vec<Request>>>,
+    daemon: Arc<Daemon>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -109,28 +127,43 @@ impl FakeFabricd {
     pub fn start(dir: &Path, guest: Guest) -> Self {
         let socket = dir.join("fabricd.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake fabricd");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&requests);
+        let daemon = Arc::new(Daemon {
+            guest,
+            requests: Mutex::default(),
+            running: watch::Sender::new(false),
+            refuse_stop: Mutex::new(false),
+        });
+        let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, guest.clone(), Arc::clone(&log)));
+                tokio::spawn(serve(stream, Arc::clone(&shared)));
             }
         });
         Self {
             socket,
-            requests,
+            daemon,
             task,
         }
     }
 
     pub fn requests(&self, op: u32) -> Vec<Request> {
-        self.requests
+        self.daemon
+            .requests
             .lock()
             .expect("request log")
             .iter()
             .filter(|r| r.op == op)
             .cloned()
             .collect()
+    }
+
+    pub fn is_running(&self) -> bool {
+        *self.daemon.running.borrow()
+    }
+
+    /// Whether to answer `VmStop` with an error and leave the microVM running.
+    pub fn refuse_stop(&self, refuse: bool) {
+        *self.daemon.refuse_stop.lock().expect("refuse_stop") = refuse;
     }
 }
 
@@ -171,21 +204,19 @@ fn error(message: &str) -> Vec<u8> {
     })
 }
 
-fn vm_info() -> Vec<u8> {
-    variant(VM_INFO, 1, |e| {
-        // Later optional fields such as the owner node are present, as they are from a real daemon.
-        e.map(7).expect("vec");
-        e.u8(1).expect("vec").str(VM_ID).expect("vec");
-        e.u8(2).expect("vec").str("core.kvm").expect("vec");
-        e.u8(3)
-            .expect("vec")
-            .str("Running (KVM-Interactive)")
-            .expect("vec");
-        e.u8(4).expect("vec").u32(1).expect("vec");
-        e.u8(5).expect("vec").u64(256 << 20).expect("vec");
-        e.u8(6).expect("vec").u64(1).expect("vec");
-        e.u8(8).expect("vec").str("example-host").expect("vec");
-    })
+fn vm_info(e: &mut Encoder<&mut Vec<u8>>) {
+    // Later optional fields such as the owner node are present, as they are from a real daemon.
+    e.map(7).expect("vec");
+    e.u8(1).expect("vec").str(VM_ID).expect("vec");
+    e.u8(2).expect("vec").str("core.kvm").expect("vec");
+    e.u8(3)
+        .expect("vec")
+        .str("Running (KVM-Interactive)")
+        .expect("vec");
+    e.u8(4).expect("vec").u32(1).expect("vec");
+    e.u8(5).expect("vec").u64(256 << 20).expect("vec");
+    e.u8(6).expect("vec").u64(1).expect("vec");
+    e.u8(8).expect("vec").str("example-host").expect("vec");
 }
 
 fn shell_bytes(kind: u32, data: &[u8]) -> Vec<u8> {
@@ -200,7 +231,7 @@ fn shell_exit(code: i32) -> Vec<u8> {
     })
 }
 
-async fn serve(mut stream: UnixStream, guest: Guest, log: Arc<Mutex<Vec<Request>>>) {
+async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
     while let Some(frame) = read_frame(&mut stream).await {
         let mut d = Decoder::new(&frame);
         assert_eq!(d.array().expect("request"), Some(2));
@@ -208,14 +239,40 @@ async fn serve(mut stream: UnixStream, guest: Guest, log: Arc<Mutex<Vec<Request>
         let Value::Array(fields) = value(&mut d) else {
             panic!("request {op} has no field array");
         };
-        log.lock()
+        let request = Request { op, fields };
+        daemon
+            .requests
+            .lock()
             .expect("request log")
-            .push(Request { op, fields });
+            .push(request.clone());
         match op {
-            VM_BOOT_INTERACTIVE => write_frame(&mut stream, &vm_info()).await,
-            VM_STOP => write_frame(&mut stream, &variant(ACK, 0, |_| {})).await,
+            VM_BOOT_INTERACTIVE => {
+                daemon.running.send_replace(true);
+                write_frame(&mut stream, &variant(VM_INFO, 1, vm_info)).await;
+            }
+            VM_LIST => {
+                let running = *daemon.running.borrow();
+                let reply = variant(VM_LIST_REPLY, 1, |e| {
+                    e.array(u64::from(running)).expect("vec");
+                    if running {
+                        vm_info(e);
+                    }
+                });
+                write_frame(&mut stream, &reply).await;
+            }
+            VM_STOP => {
+                let refused = *daemon.refuse_stop.lock().expect("refuse_stop");
+                let reply = if refused {
+                    error("the microVM does not stop")
+                } else if daemon.running.send_replace(false) {
+                    variant(ACK, 0, |_| {})
+                } else {
+                    error("no such microVM")
+                };
+                write_frame(&mut stream, &reply).await;
+            }
             VM_EXEC => {
-                let reply = match &guest {
+                let reply = match &daemon.guest {
                     Guest::Exec {
                         exit_code,
                         stdout,
@@ -230,10 +287,41 @@ async fn serve(mut stream: UnixStream, guest: Guest, log: Arc<Mutex<Vec<Request>
                 };
                 write_frame(&mut stream, &reply).await;
             }
-            VM_SHELL => return shell(stream, guest).await,
+            VM_SHELL => {
+                let mut running = daemon.running.subscribe();
+                let guest = match &daemon.guest {
+                    Guest::Choose(choose) => choose(&command(request.field(1))),
+                    guest => guest.clone(),
+                };
+                tokio::select! {
+                    () = shell(stream, guest) => {}
+                    _ = running.wait_for(|running| !*running) => {}
+                }
+                return;
+            }
             other => write_frame(&mut stream, &error(&format!("no request {other} here"))).await,
         }
     }
+}
+
+/// The arguments of a shell, less a leading `env -- NAME=value...`.
+fn command(argv: &Value) -> Vec<String> {
+    let Value::Array(argv) = argv else {
+        panic!("a shell without arguments");
+    };
+    let mut argv: Vec<String> = argv
+        .iter()
+        .map(|arg| match arg {
+            Value::Text(arg) => arg.clone(),
+            other => panic!("the argument {other:?}"),
+        })
+        .collect();
+    if argv.starts_with(&["env".into(), "--".into()]) {
+        argv.drain(..2);
+        let variables = argv.iter().take_while(|arg| arg.contains('=')).count();
+        argv.drain(..variables);
+    }
+    argv
 }
 
 async fn shell(mut stream: UnixStream, guest: Guest) {
@@ -276,6 +364,9 @@ async fn shell(mut stream: UnixStream, guest: Guest) {
             write_frame(&mut stream, &shell_exit(exit_code)).await;
         }
         Guest::Vanish => {}
-        Guest::Exec { .. } | Guest::Refuse(_) => unreachable!("handled before the stream starts"),
+        Guest::Stay => while read_frame(&mut stream).await.is_some() {},
+        Guest::Exec { .. } | Guest::Refuse(_) | Guest::Choose(_) => {
+            unreachable!("handled before the stream starts")
+        }
     }
 }
