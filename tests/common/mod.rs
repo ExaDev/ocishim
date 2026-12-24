@@ -40,7 +40,13 @@ const GUEST_EXEC: u32 = 18;
 const STREAM_READY: u32 = 19;
 
 /// What the daemon says it understands, by the names in `fabric-node/src/capabilities.rs`.
-pub const CAPABILITIES: [&str; 3] = ["process_state", "vm_signal", "exec_root"];
+pub const CAPABILITIES: [&str; 5] = [
+    "process_state",
+    "vm_signal",
+    "exec_root",
+    "pid_namespace",
+    "join_pid_namespace",
+];
 
 /// Where the guest agent mounts the directory that `VmBootInteractive` shares, from `fabric-guest-init/src/pid1.rs`.
 const SHARED: &str = "/workspace";
@@ -170,8 +176,23 @@ pub enum Guest {
     Trap,
     /// Run a `VmShell` that ends with 0 if this file has this content, with 1 if it has another, and with 2 if there is no such file in the root the command was given.
     Holds { path: String, content: String },
+    /// Run a `VmShell` that prints the arguments of every command in its PID namespace, itself included, one per line in alphabetical order.
+    Processes,
+    /// Run a `VmShell` that sends this signal to the commands with these arguments in its PID namespace, and ends with 0, or with 1 if there is none.
+    Signal { number: i128, command: String },
     /// Choose by the arguments of a `VmShell`.
     Choose(fn(&[String]) -> Guest),
+}
+
+/// A command that the guest runs.
+///
+/// The end of the first process of a PID namespace does not end the others here, as it does in a real guest, so a shim that leaves them behind is noticed.
+struct Running {
+    argv: String,
+    /// The id of the command whose PID namespace it is in, or `None` for that of the guest agent.
+    pids: Option<Vec<u8>>,
+    /// Where signals to it go.
+    signals: mpsc::UnboundedSender<i128>,
 }
 
 /// What the daemon remembers between connections.
@@ -184,8 +205,8 @@ struct Daemon {
     wait: Mutex<Wait>,
     /// The initramfs of each `VmBoot`, read when the request arrives: the runtime removes the file once the run is over.
     boot_initrds: Mutex<Vec<Vec<u8>>>,
-    /// Where signals go to, by the id of the running command.
-    commands: Mutex<BTreeMap<Vec<u8>, mpsc::UnboundedSender<i128>>>,
+    /// The running commands by id.
+    commands: Mutex<BTreeMap<Vec<u8>, Running>>,
     /// How many signals to refuse as a guest does that has not started the command yet.
     refuse_signals: Mutex<u32>,
     /// The capabilities it reports, or none if it is older than the list.
@@ -465,16 +486,25 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                     }
                     guest => guest,
                 };
+                let argv = command(request.field(1)).join(" ");
                 let Value::Bytes(id) = request.field(7).clone() else {
                     panic!("a shell without an id cannot be signalled: {request:?}");
                 };
                 assert_eq!(id.len(), 16);
+                let pids = match pid_namespace(&daemon, &id, &request) {
+                    Ok(pids) => pids,
+                    Err(message) => return write_frame(&mut stream, &error(message)).await,
+                };
                 let (sender, signals) = mpsc::unbounded_channel();
-                daemon
-                    .commands
-                    .lock()
-                    .expect("commands")
-                    .insert(id.clone(), sender);
+                daemon.commands.lock().expect("commands").insert(
+                    id.clone(),
+                    Running {
+                        argv,
+                        pids: pids.clone(),
+                        signals: sender,
+                    },
+                );
+                let guest = act_on_processes(&daemon, pids.as_ref(), guest);
                 tokio::select! {
                     () = shell(stream, guest, signals) => {}
                     _ = running.wait_for(|running| !*running) => {}
@@ -491,6 +521,59 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
             }
             other => write_frame(&mut stream, &error(&format!("no request {other} here"))).await,
         }
+    }
+}
+
+/// The PID namespace that the `VmShell` of the command `id` asks for, or why the guest starts nothing.
+fn pid_namespace(
+    daemon: &Daemon,
+    id: &[u8],
+    request: &Request,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    match (request.field(10), request.field(11)) {
+        (Value::Null | Value::Bool(false), Value::Null) => Ok(None),
+        (Value::Bool(true), Value::Null) => Ok(Some(id.to_vec())),
+        (Value::Null | Value::Bool(false), Value::Bytes(other)) => {
+            assert_eq!(other.len(), 16);
+            let commands = daemon.commands.lock().expect("commands");
+            commands
+                .get(other)
+                .map(|other| other.pids.clone())
+                .ok_or("no command with this id is running")
+        }
+        (Value::Bool(true), Value::Bytes(_)) => Err("both a PID namespace of its own and another"),
+        other => panic!("the PID namespace {other:?}"),
+    }
+}
+
+/// Do what `guest` does with the commands in the PID namespace `pids`, if that is what it does.
+fn act_on_processes(daemon: &Daemon, pids: Option<&Vec<u8>>, guest: Guest) -> Guest {
+    let commands = daemon.commands.lock().expect("commands");
+    let seen = || {
+        commands
+            .values()
+            .filter(|other| other.pids.as_ref() == pids)
+    };
+    let (stdout, exit_code) = match guest {
+        Guest::Processes => {
+            let mut lines: Vec<&str> = seen().map(|other| other.argv.as_str()).collect();
+            lines.sort_unstable();
+            (lines.join("\n").into_bytes(), 0)
+        }
+        Guest::Signal { number, command } => {
+            let mut exit_code = 1;
+            for other in seen().filter(|other| other.argv == command) {
+                other.signals.send(number).expect("a running command");
+                exit_code = 0;
+            }
+            (Vec::new(), exit_code)
+        }
+        guest => return guest,
+    };
+    Guest::Print {
+        stdout,
+        stderr: Vec::new(),
+        exit_code,
     }
 }
 
@@ -560,7 +643,7 @@ fn signal(daemon: &Daemon, request: &Request) -> Result<(), &'static str> {
         return Err("no command with this id is running");
     }
     // Fails for a command that is ending, which is a zombie to a real guest.
-    let _ = command.send(*number);
+    let _ = command.signals.send(*number);
     Ok(())
 }
 
@@ -639,7 +722,12 @@ async fn shell(mut stream: UnixStream, guest: Guest, mut signals: mpsc::Unbounde
                 write_frame(&mut stream, &shell_bytes(1, line.as_bytes())).await;
             }
         }
-        Guest::Exec { .. } | Guest::Refuse(_) | Guest::Holds { .. } | Guest::Choose(_) => {
+        Guest::Exec { .. }
+        | Guest::Refuse(_)
+        | Guest::Holds { .. }
+        | Guest::Processes
+        | Guest::Signal { .. }
+        | Guest::Choose(_) => {
             unreachable!("handled before the stream starts")
         }
     }

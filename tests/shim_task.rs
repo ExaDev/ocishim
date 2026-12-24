@@ -264,6 +264,8 @@ async fn a_container_runs_from_create_to_shutdown() {
         ]
     );
     assert_eq!(shell.field(6), &variables(&[("LANG", "C")]));
+    // It is the first process of a PID namespace.
+    assert_eq!(shell.field(10), &Value::Bool(true));
     assert_eq!(
         shim.state("").await.status.enum_value(),
         Ok(api::Status::RUNNING)
@@ -334,6 +336,12 @@ async fn an_exec_has_its_own_streams_status_and_events() {
     assert_eq!(shim.events.next().await, "/tasks/exec-started box side");
     stdout.expect(b"a b").await;
     stderr.expect(b"warning").await;
+    // It is among the processes of the container.
+    let [container, exec] = shim.fabricd.requests(VM_SHELL).try_into().expect("shells");
+    assert_eq!(
+        (exec.field(10), exec.field(11)),
+        (&Value::Null, container.field(7))
+    );
     assert_eq!(shim.wait("side").await, 7);
     assert_eq!(shim.events.next().await, "/tasks/exit box side 7");
     assert_eq!(shim.delete("side").await.expect("delete").exit_status, 7);
