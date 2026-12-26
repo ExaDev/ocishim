@@ -62,6 +62,9 @@ pub const UNBINDING: &str = "vm_unbind";
 /// A target at which no guest mounts anything.
 pub const REFUSED_TARGET: &str = "/refused";
 
+/// The port the daemon chooses when it is asked for any.
+pub const FREE_PORT: u16 = 49152;
+
 /// Where the guest agent mounts the directory that `VmBootInteractive` shares, from `fabric-guest-init/src/pid1.rs`.
 const SHARED: &str = "/workspace";
 
@@ -499,7 +502,11 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                         let Value::Int(port) = request.field(1) else {
                             panic!("no host port in {request:?}");
                         };
-                        e.u16(u16::try_from(*port).expect("port")).expect("vec");
+                        let port = match u16::try_from(*port).expect("port") {
+                            0 => FREE_PORT,
+                            port => port,
+                        };
+                        e.u16(port).expect("vec");
                         // The peers that offer the port later.
                         e.array(1).expect("vec").str("example-peer").expect("vec");
                     })

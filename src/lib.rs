@@ -11,6 +11,8 @@
 #[cfg(unix)]
 pub mod containerd;
 #[cfg(unix)]
+pub mod docker_host_config;
+#[cfg(unix)]
 pub mod docker_sock;
 #[cfg(unix)]
 pub mod fabricd_runtime;
@@ -37,14 +39,16 @@ use fabric_traits::{
 };
 
 #[cfg(unix)]
+pub use docker_host_config::{DockerBindOptions, DockerHostConfig, DockerMount, DockerPortBinding};
+#[cfg(unix)]
 pub use docker_sock::{
     DockerBuildBody, DockerBuildResponse, DockerCommitResponse, DockerContainerSummary,
-    DockerCreateBody, DockerCreateResponse, DockerHostConfig, DockerSockServer, DockerUnixClient,
+    DockerCreateBody, DockerCreateResponse, DockerSockServer, DockerUnixClient,
 };
 #[cfg(unix)]
 pub use fabricd_runtime::{
     DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, HostBind, LiveContainerRunner,
-    RunCommandSpec,
+    PublishedPort, RunCommandSpec,
 };
 #[cfg(unix)]
 pub use guest_exec::{

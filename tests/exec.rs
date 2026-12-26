@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, Wait,
-    CAPABILITIES, GIVING, SNAPSHOT_ROOT, VM_ATTACH_BIND, VM_BOOT, VM_BOOT_INTERACTIVE,
-    VM_DETACH_BIND, VM_EXEC, VM_ID, VM_PUBLISH_PORT, VM_REPLACE_SECRETS, VM_SHELL, VM_SNAPSHOT,
-    VM_STOP, VM_WAIT,
+    CAPABILITIES, FREE_PORT, GIVING, SNAPSHOT_ROOT, STATUS, VM_ATTACH_BIND, VM_BOOT,
+    VM_BOOT_INTERACTIVE, VM_DETACH_BIND, VM_EXEC, VM_ID, VM_PUBLISH_PORT, VM_REPLACE_SECRETS,
+    VM_SHELL, VM_SNAPSHOT, VM_STOP, VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
@@ -21,9 +21,11 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::runtime::ArtifactRoot;
 use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, FabricResult, LoopbackScope};
 use ocishim::{
-    captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
-    ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig, FabricDaemonRuntime, HostBind,
-    MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec, EMPTY_DIR_SOURCE,
+    captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerBuildRouter,
+    DockerRunRequest, DockerSockServer, DockerUnixClient, ExecEvent, ExecOutput, ExecProcess,
+    FabricDaemonConfig, FabricDaemonRuntime, HostBind, HostRuntimeCapabilities,
+    MockOciRegistryServer, OciPullPolicy, OciRegistryClient, PublishedPort, RunCommandSpec,
+    EMPTY_DIR_SOURCE,
 };
 
 const KERNEL: &[u8] = b"kernel";
@@ -908,7 +910,286 @@ fn run(timeout: Duration) -> RunCommandSpec {
         cwd_override: Some("/srv".into()),
         target_arch: None,
         timeout,
+        binds: Vec::new(),
+        ports: Vec::new(),
     }
+}
+
+/// The container of [`run`], with a directory of the host and two ports.
+fn run_with_gifts(host: &Host) -> RunCommandSpec {
+    let port = |host_port, guest_port| PublishedPort {
+        host_port,
+        guest_port,
+    };
+    RunCommandSpec {
+        binds: vec![HostBind {
+            source: host.dir.path().into(),
+            target: "/data".into(),
+            read_only: true,
+        }],
+        ports: vec![port(8080, 80), port(0, 443)],
+        ..run(Duration::from_millis(1))
+    }
+}
+
+/// What the host gives a container is there before its command starts, and its time is not limited.
+#[tokio::test]
+async fn a_container_command_with_volumes_and_ports_runs_under_the_guest_agent() {
+    let host = host(Guest::Print {
+        stdout: b"hello".to_vec(),
+        stderr: b"oops".to_vec(),
+        exit_code: 7,
+    })
+    .await;
+    let out = host
+        .runtime
+        .run_container_command(run_with_gifts(&host))
+        .await
+        .expect("run");
+    assert_eq!(out.stdout, b"hello");
+    assert_eq!(out.stderr, b"oops");
+    assert_eq!(out.exit_code, Some(7));
+
+    let steps: Vec<u32> = host
+        .fabricd
+        .operations()
+        .into_iter()
+        .filter(|op| *op != STATUS)
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            VM_BOOT_INTERACTIVE,
+            VM_ATTACH_BIND,
+            VM_PUBLISH_PORT,
+            VM_PUBLISH_PORT,
+            VM_SHELL,
+            VM_STOP
+        ]
+    );
+    let [bind] = host
+        .fabricd
+        .requests(VM_ATTACH_BIND)
+        .try_into()
+        .expect("one bind");
+    let source = host.dir.path().display().to_string();
+    assert_eq!(
+        bind.fields[..4],
+        [text(VM_ID), text(&source), text("/data"), Value::Bool(true)]
+    );
+    let ports: Vec<_> = host
+        .fabricd
+        .requests(VM_PUBLISH_PORT)
+        .iter()
+        .map(|request| request.fields[1..3].to_vec())
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            [Value::Int(8080), Value::Int(80)],
+            [Value::Int(0), Value::Int(443)]
+        ]
+    );
+    let [shell] = host
+        .fabricd
+        .requests(VM_SHELL)
+        .try_into()
+        .expect("one shell");
+    assert_eq!(shell.field(1), &texts(&["/bin/app", "serve", "--now"]));
+    assert_eq!(shell.field(10), &Value::Bool(true), "a PID namespace");
+    assert_eq!(work_files(&host), 0);
+}
+
+#[tokio::test]
+async fn a_container_that_is_not_given_its_volume_does_not_run() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd.refuse_gifts(true);
+    let run = host.runtime.run_container_command(run_with_gifts(&host));
+    let err = run.await.expect_err("no volume");
+    assert!(
+        matches!(&err, FabricError::Transport(m) if m.contains("does not take this")),
+        "{err}"
+    );
+    assert!(host.fabricd.requests(VM_SHELL).is_empty());
+    assert!(!host.fabricd.is_running());
+    assert_eq!(work_files(&host), 0);
+}
+
+struct Docker {
+    client: DockerUnixClient,
+    _server: DockerSockServer,
+}
+
+impl Docker {
+    /// Serve the Docker API with `runtime`.
+    async fn new(dir: &Path, runtime: FabricDaemonRuntime) -> Self {
+        let socket = dir.join("docker.sock");
+        let runtime = Arc::new(runtime);
+        let shim = Arc::new(ContainerdShimFabricV2::new(Arc::clone(&runtime)));
+        let router = DockerBuildRouter::new(HostRuntimeCapabilities::detect_local());
+        let server = DockerSockServer::bind_with_runner(&socket, shim, Some(runtime), router);
+        Self {
+            _server: server.await.expect("docker.sock"),
+            client: DockerUnixClient::new(socket),
+        }
+    }
+
+    async fn post(&self, path: &str) -> u16 {
+        let reply = self.client.request("POST", path, None);
+        reply.await.expect(path).0
+    }
+
+    async fn create(&self, name: &str, host_config: serde_json::Value) -> u16 {
+        let body = serde_json::json!({
+            "Image": "app:v1",
+            "Entrypoint": ["/bin/app"],
+            "HostConfig": host_config,
+        });
+        let body = serde_json::to_vec(&body).expect("json");
+        let path = format!("/containers/create?name={name}");
+        let reply = self.client.request("POST", &path, Some(&body));
+        reply.await.expect("create").0
+    }
+
+    async fn inspect(&self, name: &str) -> serde_json::Value {
+        let path = format!("/containers/{name}/json");
+        let (status, body) = self.client.request("GET", &path, None).await.expect("json");
+        assert_eq!(status, 200);
+        serde_json::from_slice(&body).expect("json")
+    }
+}
+
+#[tokio::test]
+async fn docker_run_has_its_volume_and_ports_until_it_is_stopped() {
+    let Host {
+        dir,
+        fabricd,
+        registry: _registry,
+        runtime,
+    } = host(Guest::Stay).await;
+    let docker = Docker::new(dir.path(), runtime).await;
+    let config = serde_json::json!({
+        "Binds": [format!("{}:/data:ro", dir.path().display())],
+        "PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "0"}]},
+    });
+    assert_eq!(docker.create("web", config).await, 201);
+    assert_eq!(docker.post("/containers/web/start").await, 204);
+    assert_eq!(docker.post("/containers/web/start").await, 304);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while fabricd.requests(VM_SHELL).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the command starts");
+    assert_eq!(fabricd.bound(), ["/data"]);
+    let web = docker.inspect("web").await;
+    assert_eq!(web["State"]["Running"], true);
+    assert_eq!(
+        web["NetworkSettings"]["Ports"],
+        serde_json::json!({"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": FREE_PORT.to_string()}]})
+    );
+
+    fabricd.refuse_stop(true);
+    assert_eq!(docker.post("/containers/web/stop").await, 500);
+    assert_eq!(docker.inspect("web").await["State"]["Running"], true);
+
+    fabricd.refuse_stop(false);
+    assert_eq!(docker.post("/containers/web/stop").await, 204);
+    assert!(!fabricd.is_running());
+    // Its exit code stays that of the first stop.
+    assert_eq!(docker.post("/containers/web/kill").await, 204);
+    let web = docker.inspect("web").await;
+    assert_eq!(web["State"]["Running"], false);
+    assert_eq!(web["State"]["ExitCode"], 143);
+    assert_eq!(web["State"]["Error"], "");
+    assert_eq!(web["NetworkSettings"]["Ports"], serde_json::json!({}));
+}
+
+/// The container has its result by then.
+#[tokio::test]
+async fn a_microvm_that_outlives_its_container_is_stopped_when_that_is_removed() {
+    for auto_remove in [false, true] {
+        let Host {
+            dir,
+            fabricd,
+            registry: _registry,
+            runtime,
+        } = host(Guest::Print {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code: 7,
+        })
+        .await;
+        let docker = Docker::new(dir.path(), runtime).await;
+        let config = serde_json::json!({
+            "Binds": [format!("{}:/data", dir.path().display())],
+            "AutoRemove": auto_remove,
+        });
+        assert_eq!(docker.create("web", config).await, 201);
+        fabricd.refuse_stop(true);
+        assert_eq!(docker.post("/containers/web/start").await, 204);
+        let path = "/containers/web/wait";
+        let (_, status) = tokio::time::timeout(
+            Duration::from_secs(60),
+            docker.client.request("POST", path, None),
+        )
+        .await
+        .expect("the container ends")
+        .expect("wait");
+        assert!(contains(&status, br#""StatusCode":7"#));
+        assert_eq!(docker.inspect("web").await["State"]["ExitCode"], 7);
+
+        let remove = async || {
+            let reply = docker.client.request("DELETE", "/containers/web", None);
+            reply.await.expect("remove").0
+        };
+        assert_eq!(remove().await, 500);
+        assert!(fabricd.is_running());
+        fabricd.refuse_stop(false);
+        assert_eq!(remove().await, 204);
+        assert!(!fabricd.is_running());
+        assert_eq!(remove().await, 404);
+    }
+}
+
+/// The stop comes before the microVM is there.
+#[tokio::test]
+async fn a_container_can_be_stopped_while_it_starts() {
+    let Host {
+        dir,
+        fabricd,
+        registry: _registry,
+        runtime,
+    } = host(Guest::Stay).await;
+    let docker = Docker::new(dir.path(), runtime).await;
+    let config = serde_json::json!({"Binds": [format!("{}:/data", dir.path().display())]});
+    assert_eq!(docker.create("web", config).await, 201);
+    assert_eq!(docker.post("/containers/web/start").await, 204);
+    let stop = docker.post("/containers/web/stop");
+    let stop = tokio::time::timeout(Duration::from_secs(60), stop);
+    assert_eq!(stop.await.expect("the container ends"), 204);
+    assert!(!fabricd.is_running());
+    assert_eq!(
+        docker.inspect("web").await["State"]["ExitCode"],
+        serde_json::json!(143)
+    );
+}
+
+#[tokio::test]
+async fn docker_refuses_what_a_microvm_cannot_be_given() {
+    let Host {
+        dir,
+        fabricd,
+        registry: _registry,
+        runtime,
+    } = host(Guest::Stay).await;
+    let docker = Docker::new(dir.path(), runtime).await;
+    let named = serde_json::json!({"Binds": ["name:/data"]});
+    assert_eq!(docker.create("a", named).await, 501);
+    let relative = serde_json::json!({"Binds": ["/srv:data"]});
+    assert_eq!(docker.create("b", relative).await, 400);
+    assert!(fabricd.operations().is_empty());
 }
 
 /// `docker run` boots with `VmBoot`, waits with `VmWait` and then stops the microVM.

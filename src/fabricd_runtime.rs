@@ -27,8 +27,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::guest_exec::{
-    environment, read_frame, route, write_frame, ExecOutput, ExecProcess, ExecRoute, ExecSession,
-    GuestCommand, PidNamespace, TerminalSize,
+    environment, read_frame, route, write_frame, ExecEvent, ExecOutput, ExecProcess, ExecRoute,
+    ExecSession, GuestCommand, PidNamespace, TerminalSize,
 };
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 use crate::k8s_adapters::EMPTY_DIR_SOURCE;
@@ -321,9 +321,12 @@ enum WireResp {
     },
     #[n(19)]
     StreamReady,
-    /// Its fields are the port and the peers that offer it only once they are reached.
+    /// Its other field has the peers that offer the port only once they are reached.
     #[n(32)]
-    VmPortPublished,
+    VmPortPublished {
+        #[n(0)]
+        host_port: u16,
+    },
 }
 
 /// A microVM this runtime booted, and the initramfs file written for it.
@@ -333,6 +336,8 @@ struct LiveVm {
     initrd_path: PathBuf,
     /// Directories of this host that hold its `emptyDir` volumes.
     empty_dirs: Vec<PathBuf>,
+    /// The ports published for a container command, with those the host chose.
+    ports: Vec<PublishedPort>,
 }
 
 /// The microVMs by container or pod id, and the processes started in them that no one has taken yet.
@@ -351,6 +356,14 @@ pub struct HostBind {
     pub source: PathBuf,
     pub target: String,
     pub read_only: bool,
+}
+
+/// A TCP port of a container that its host offers on the loopback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedPort {
+    /// The port of the host, or 0 for a free one.
+    pub host_port: u16,
+    pub guest_port: u16,
 }
 
 /// Configuration for [`FabricDaemonRuntime`].
@@ -496,7 +509,11 @@ impl FabricDaemonRuntime {
     }
 
     /// Execute an OCI container command inside a real `core.kvm` / `core.vz` microVM managed by
-    /// `fabricd`, capturing stdout, stderr, and exit code from the guest serial console.
+    /// `fabricd`, capturing stdout, stderr, and exit code.
+    ///
+    /// The guest writes them to its serial console, and has to end in time. With `binds` or `ports` it runs under the guest agent instead, for as long as it takes, because the microVM can only be given those once it runs.
+    ///
+    /// The microVM stops with the command. If it does not, that is only written to standard error, and [`Self::stop_container_vm`] tries again.
     pub async fn run_container_command(&self, req: RunCommandSpec) -> FabricResult<GuestRunOutput> {
         let RunCommandSpec {
             container_id,
@@ -507,6 +524,8 @@ impl FabricDaemonRuntime {
             cwd_override,
             target_arch,
             timeout,
+            binds,
+            ports,
         } = req;
         let (kernel, guest_init_bin) = self.boot_files()?;
 
@@ -514,19 +533,12 @@ impl FabricDaemonRuntime {
             .pull_and_cache(&image_ref, target_arch.as_deref())
             .await?;
 
-        let mut argv = match entrypoint_override {
-            Some(ep) if !ep.is_empty() => ep,
-            _ => pulled.config.entrypoint.clone(),
-        };
-        if let Some(cmd) = cmd_override {
-            if !cmd.is_empty() {
-                argv.extend(cmd);
-            } else if argv.is_empty() {
-                argv.extend(pulled.config.cmd.clone());
-            }
-        } else if argv.is_empty() {
-            argv.extend(pulled.config.cmd.clone());
-        }
+        let argv = arguments(
+            entrypoint_override,
+            cmd_override.unwrap_or_default(),
+            &pulled.config.entrypoint,
+            &pulled.config.cmd,
+        );
         if argv.is_empty() {
             return Err(FabricError::InvalidState(format!(
                 "image '{image_ref}' has no Entrypoint or Cmd and no command override was given"
@@ -557,6 +569,13 @@ impl FabricDaemonRuntime {
             env: env_map.into_iter().collect(),
             cwd,
         };
+        if !binds.is_empty() || !ports.is_empty() {
+            let initrd = build_oci_initramfs(&pulled.layer_blobs, &guest_init_bin, None)?;
+            self.boot_pod(&container_id, kernel, &initrd, None).await?;
+            let output = self.run_in(&container_id, spec, &binds, &ports).await;
+            self.stop_after_run(&container_id).await;
+            return output;
+        }
         let initrd_bytes = build_oci_initramfs(&pulled.layer_blobs, &guest_init_bin, Some(&spec))?;
 
         let initrd_path = self.write_initrd(&container_id, &initrd_bytes)?;
@@ -604,23 +623,21 @@ impl FabricDaemonRuntime {
             container_id.clone(),
             LiveVm {
                 vm_id_hex: vm_id_hex.clone(),
-                initrd_path: initrd_path.clone(),
+                initrd_path,
                 empty_dirs: Vec::new(),
+                ports: Vec::new(),
             },
         );
 
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let wait_res = self
             .rpc(&WireReq::VmWait {
-                vm_id_hex: vm_id_hex.clone(),
+                vm_id_hex,
                 timeout_ms,
             })
             .await;
 
-        // Always stop the VM slot and remove temporary initrd once finished.
-        self.live.lock().await.vms.remove(&container_id);
-        let _ = self.rpc(&WireReq::VmStop { vm_id_hex }).await;
-        let _ = std::fs::remove_file(&initrd_path);
+        self.stop_after_run(&container_id).await;
 
         match wait_res? {
             WireResp::VmOutput { exited, serial } => {
@@ -644,6 +661,58 @@ impl FabricDaemonRuntime {
                 "unexpected VmWait response: {other:?}"
             ))),
         }
+    }
+
+    /// Stop the microVM of a command that has ended, whose result is worth more than whether this works.
+    async fn stop_after_run(&self, container_id: &str) {
+        if let Err(e) = self.stop_container_vm(container_id).await {
+            eprintln!("the microVM of container '{container_id}' still runs: {e}");
+        }
+    }
+
+    /// Give the running pod `pod_id` what `binds` and `ports` name, then run `spec` in it to its end.
+    async fn run_in(
+        &self,
+        pod_id: &str,
+        spec: GuestRunSpec,
+        binds: &[HostBind],
+        ports: &[PublishedPort],
+    ) -> FabricResult<GuestRunOutput> {
+        for bind in binds {
+            self.attach_bind(pod_id, bind, None).await?;
+        }
+        for port in ports {
+            let host_port = self.publish(pod_id, *port, LoopbackScope::Isolated).await?;
+            if let Some(vm) = self.live.lock().await.vms.get_mut(pod_id) {
+                vm.ports.push(PublishedPort { host_port, ..*port });
+            }
+        }
+        let command = GuestCommand {
+            argv: spec.argv,
+            env: spec.env,
+            cwd: spec.cwd,
+            root: None,
+            process: ProcessAttributes::default(),
+        };
+        let (_, session) = self
+            .open_shell(pod_id, command, PidNamespace::Own, None)
+            .await?;
+        let (mut input, mut events) = session.split();
+        // Fails when the process has already ended, which its output reports.
+        let _ = input.close().await;
+        let mut output = GuestRunOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code: None,
+        };
+        while output.exit_code.is_none() {
+            match events.next().await? {
+                ExecEvent::Stdout(data) => output.stdout.extend(data),
+                ExecEvent::Stderr(data) => output.stderr.extend(data),
+                ExecEvent::Exit(code) => output.exit_code = Some(code),
+            }
+        }
+        Ok(output)
     }
 
     /// Boot a pod on a root filesystem that is already unpacked, instead of on an image this runtime pulled.
@@ -671,6 +740,12 @@ impl FabricDaemonRuntime {
             return Ok(());
         };
         if let Err(e) = self.vm_stop(&vm.vm_id_hex).await {
+            let vms = self.list_vms().await;
+            let is_gone =
+                vms.is_ok_and(|vms| vms.iter().all(|other| other.vm_id_hex != vm.vm_id_hex));
+            if is_gone {
+                return Self::remove_files_of(&vm);
+            }
             self.live
                 .lock()
                 .await
@@ -678,6 +753,10 @@ impl FabricDaemonRuntime {
                 .insert(container_id.to_string(), vm);
             return Err(e);
         }
+        Self::remove_files_of(&vm)
+    }
+
+    fn remove_files_of(vm: &LiveVm) -> FabricResult<()> {
         for dir in &vm.empty_dirs {
             std::fs::remove_dir_all(dir).map_err(|e| {
                 FabricError::Transport(format!("remove emptyDir '{}': {e}", dir.display()))
@@ -810,11 +889,36 @@ impl FabricDaemonRuntime {
         }
     }
 
+    /// Offer the TCP port `guest_port` of a running pod as `host_port` of `127.0.0.1` of this host, or for 0 as a free one, or with `MeshShared` on every host of the fabric, until the pod ends. Returns the port of the host.
+    pub async fn publish(
+        &self,
+        pod_id: &str,
+        port: PublishedPort,
+        scope: LoopbackScope,
+    ) -> FabricResult<u16> {
+        let request = WireReq::VmPublishPort {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            host_port: port.host_port,
+            guest_port: port.guest_port,
+            scope: scope.into(),
+        };
+        self.require_capabilities(&[VM_PUBLISH]).await?;
+        match self.rpc(&request).await? {
+            WireResp::VmPortPublished { host_port } => Ok(host_port),
+            WireResp::Error { message } => Err(FabricError::Transport(format!(
+                "fabricd {VM_PUBLISH}: {message}"
+            ))),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected {VM_PUBLISH} response: {other:?}"
+            ))),
+        }
+    }
+
     /// Send a request that needs `capability` and that `fabricd` answers with nothing but whether it did it.
     async fn give(&self, capability: &str, request: &WireReq) -> FabricResult<()> {
         self.require_capabilities(&[capability]).await?;
         match self.rpc(request).await? {
-            WireResp::Ack | WireResp::VmPortPublished => Ok(()),
+            WireResp::Ack => Ok(()),
             WireResp::Error { message } => Err(FabricError::Transport(format!(
                 "fabricd {capability}: {message}"
             ))),
@@ -1001,6 +1105,7 @@ impl FabricDaemonRuntime {
                 vm_id_hex,
                 initrd_path,
                 empty_dirs: Vec::new(),
+                ports: Vec::new(),
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&initrd_path);
@@ -1083,7 +1188,31 @@ pub struct RunCommandSpec {
     pub env_override: Vec<(String, String)>,
     pub cwd_override: Option<String>,
     pub target_arch: Option<String>,
+    /// How long a command without `binds` and `ports` may run.
     pub timeout: Duration,
+    pub binds: Vec<HostBind>,
+    pub ports: Vec<PublishedPort>,
+}
+
+/// What a container runs, by the rules of Docker: an entrypoint of its own takes the place of both `Entrypoint` and `Cmd` of the image, and one that is a single empty string stands for none.
+fn arguments(
+    entrypoint: Option<Vec<String>>,
+    cmd: Vec<String>,
+    image_entrypoint: &[String],
+    image_cmd: &[String],
+) -> Vec<String> {
+    let has_own = entrypoint.as_ref().is_some_and(|own| !own.is_empty());
+    let cmd = if has_own || !cmd.is_empty() {
+        cmd
+    } else {
+        image_cmd.to_vec()
+    };
+    let entrypoint = entrypoint.unwrap_or_else(|| image_entrypoint.to_vec());
+    if entrypoint == [""] {
+        cmd
+    } else {
+        [entrypoint, cmd].concat()
+    }
 }
 
 /// Optional live command runner attached to [`crate::DockerSockServer`] so real `docker run`
@@ -1093,6 +1222,8 @@ pub trait LiveContainerRunner: Send + Sync {
     async fn pull_image(&self, image_ref: &str, arch: Option<&str>) -> FabricResult<String>;
     async fn run_command(&self, req: RunCommandSpec) -> FabricResult<GuestRunOutput>;
     async fn stop_vm(&self, container_id: &str) -> FabricResult<()>;
+    /// The ports of a running container that the host offers, with those it chose itself.
+    async fn published_ports(&self, container_id: &str) -> Vec<PublishedPort>;
 }
 
 #[async_trait]
@@ -1108,6 +1239,13 @@ impl LiveContainerRunner for FabricDaemonRuntime {
 
     async fn stop_vm(&self, container_id: &str) -> FabricResult<()> {
         self.stop_container_vm(container_id).await
+    }
+
+    async fn published_ports(&self, container_id: &str) -> Vec<PublishedPort> {
+        let live = self.live.lock().await;
+        live.vms
+            .get(container_id)
+            .map_or_else(Vec::new, |vm| vm.ports.clone())
     }
 }
 
@@ -1224,13 +1362,11 @@ impl ContainerRuntime for FabricDaemonRuntime {
         port: u16,
         scope: LoopbackScope,
     ) -> FabricResult<()> {
-        let request = WireReq::VmPublishPort {
-            vm_id_hex: self.vm_of(pod_id).await?,
+        let port = PublishedPort {
             host_port: port,
             guest_port: port,
-            scope: scope.into(),
         };
-        self.give(VM_PUBLISH, &request).await
+        self.publish(pod_id, port, scope).await.map(drop)
     }
 
     /// Replace all secrets of a running pod with `secrets`. Its programs read each as the file of that name in `/run/fabric/secrets`, a `tmpfs` that is never swapped, and see the old set or the new one, never a mix.
@@ -1278,5 +1414,25 @@ impl ContainerRuntime for FabricDaemonRuntime {
             .pull_stack_bundle(bundle_ref, self.cfg.registry_endpoint.as_deref())
             .await?
             .into_stack_release()
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::arguments;
+
+    #[test]
+    fn an_entrypoint_of_its_own_replaces_the_command_of_the_image() {
+        let words = |text: &str| text.split_whitespace().map(String::from).collect();
+        let run = |entrypoint: Option<Vec<String>>, cmd: &str| {
+            let cmd: Vec<String> = words(cmd);
+            arguments(entrypoint, cmd, &["/init".into()], &["serve".into()]).join(" ")
+        };
+        assert_eq!(run(None, ""), "/init serve");
+        assert_eq!(run(None, "check --all"), "/init check --all");
+        assert_eq!(run(Some(words("/bin/sh -e")), ""), "/bin/sh -e");
+        assert_eq!(run(Some(words("/bin/sh")), "-c true"), "/bin/sh -c true");
+        assert_eq!(run(Some(vec![String::new()]), "ls"), "ls");
+        assert_eq!(run(Some(Vec::new()), ""), "serve");
     }
 }
