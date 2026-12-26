@@ -59,6 +59,9 @@ pub const GIVING: [&str; 3] = ["vm_secrets", "vm_binds", "vm_publish"];
 /// What it has to understand to take a bind mount away from a running microVM.
 pub const UNBINDING: &str = "vm_unbind";
 
+/// What it has to understand to have a microVM take the place of a network namespace.
+pub const NETWORK: &str = "vm_network_namespace";
+
 /// A target at which no guest mounts anything.
 pub const REFUSED_TARGET: &str = "/refused";
 
@@ -262,7 +265,9 @@ impl FakeFabricd {
             commands: Mutex::default(),
             refuse_signals: Mutex::default(),
             binds: Mutex::default(),
-            capabilities: Mutex::new(Some([&CAPABILITIES[..], &GIVING, &[UNBINDING]].concat())),
+            capabilities: Mutex::new(Some(
+                [&CAPABILITIES[..], &GIVING, &[UNBINDING, NETWORK]].concat(),
+            )),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {

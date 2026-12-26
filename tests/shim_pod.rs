@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use common::task::{exec_spec, soon, Bundle, ShimServer, PATIENCE};
 use common::{
-    text, texts, variables, Guest, Request, Value, CAPABILITIES, GIVING, REFUSED_TARGET,
+    text, texts, variables, Guest, Request, Value, CAPABILITIES, GIVING, NETWORK, REFUSED_TARGET,
     VM_ATTACH_BIND, VM_BOOT_INTERACTIVE, VM_DETACH_BIND, VM_ID, VM_SHELL, VM_SIGNAL, VM_STOP,
 };
 use containerd_shim_protos::api;
@@ -382,6 +382,27 @@ async fn a_container_of_a_pod_has_the_files_of_the_host_that_it_mounts() {
 }
 
 #[tokio::test]
+async fn the_microvm_of_a_sandbox_takes_the_place_of_its_network_namespace() {
+    let mut pod = Pod::running().await;
+    let boot = pod.shim.fabricd.requests(VM_BOOT_INTERACTIVE).remove(0);
+    assert_eq!(boot.field(13), &text("/proc/1/ns/net"));
+    pod.run("web", &["serve"]).await;
+    assert_eq!(pod.shim.fabricd.requests(VM_BOOT_INTERACTIVE).len(), 1);
+
+    // One in the network of the host has no namespace to name, and needs no more than others.
+    let pod = Pod::none().await;
+    pod.shim.fabricd.report(Some(CAPABILITIES.to_vec()));
+    let refused = pod.try_create("pod", &["pause"]).await.expect_err("create");
+    assert!(refused.to_string().contains(NETWORK), "{refused}");
+    let mut pod = Pod::none().await;
+    pod.shim.fabricd.report(Some(CAPABILITIES.to_vec()));
+    pod.run_in("pod", &["pause"], json!([{"type": "pid"}]))
+        .await;
+    let boot = pod.shim.fabricd.requests(VM_BOOT_INTERACTIVE).remove(0);
+    assert_eq!(boot.field(13), &Value::Null);
+}
+
+#[tokio::test]
 async fn a_container_of_a_pod_that_lacks_a_file_of_the_host_leaves_nothing_behind() {
     let pod = Pod::running().await;
     let host = pod.dir.path();
@@ -401,7 +422,7 @@ async fn a_container_of_a_pod_that_lacks_a_file_of_the_host_leaves_nothing_behin
     assert_eq!(std::fs::read_dir(pod.share()).expect("share").count(), 0);
 
     // One that could not be taken away again is not mounted, and others still run.
-    let known = [&CAPABILITIES[..], &GIVING].concat();
+    let known = [&CAPABILITIES[..], &GIVING, &[NETWORK]].concat();
     pod.shim.fabricd.report(Some(known));
     let refused = pod.create_in(&bundle, "web").await.expect_err("create");
     assert!(refused.to_string().contains("vm_unbind"), "{refused}");

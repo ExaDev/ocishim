@@ -23,11 +23,13 @@ It speaks ttrpc with the protobuf messages of `containerd.task.v3.Task`, and of 
 
 The containers of a pod share the microVM of the pod's sandbox, which the `io.kubernetes.cri.sandbox-id` annotation names. The sandbox boots it, and each other container gets a copy of its root filesystem in a directory of the host that the microVM has as `/workspace`, and runs with that copy as its root. A Linux host needs `virtiofsd` for that directory. Stopping the sandbox kills every container of the pod and then stops the microVM; the end of any other container leaves it running. The containers have the network and IPC namespaces of the sandbox.
 
+The microVM takes the place of the network namespace that CNI made for the sandbox: it has the interfaces, addresses and routes that are there when the sandbox is created, and what is sent to the address of the pod reaches it. What connects to a pod from inside the namespace on the host, as `kubectl port-forward` does, does not reach it. This needs `core.kvm`, and the commands `ip` and `tc` on the host. Such a pod cannot move to another host.
+
 Each container has a PID namespace of its own, and an exec starts in that of its container. It sees the processes of the container and no others, and the end of the container's first process ends them all. The kernel protects that first process from signals it does not handle, except `SIGKILL` and `SIGSTOP`, as it does under other runtimes. The containers of a pod with `shareProcessNamespace` have the PID namespace of the sandbox instead, so what one of them leaves running when its first process ends, or has moved to another process group, runs until the pod ends. With `hostPID` the containers have that of the microVM. An ephemeral container that targets another (`kubectl debug --target`) gets that of its target. containerd names the container to join by its pid on the host, so the shim runs a process there for each container, which does nothing and ends with it.
 
 A container has the bind mounts of its configuration before its first process starts, read-only ones included. Files the container changes in the others are changed on the host. A pod with one cannot move to another host until the last container that has any is deleted. The microVM has mounts of its own, so what is mounted later on one side does not appear on the other, and a container that asks for that with a shared or slave mount is refused.
 
-This needs a `fabricd` that reports the capabilities `process_state`, `vm_signal`, `exec_root`, `pid_namespace` and `join_pid_namespace`, and the `fabric-guest-init` that belongs to it. The shim refuses to start a container with any other, which would run it as root, in the files of another container or among its processes. A container with bind mounts needs `vm_binds` too, and in a pod `vm_unbind`.
+This needs a `fabricd` that reports the capabilities `process_state`, `vm_signal`, `exec_root`, `pid_namespace` and `join_pid_namespace`, and the `fabric-guest-init` that belongs to it. The shim refuses to start a container with any other, which would run it as root, in the files of another container or among its processes. A container with bind mounts needs `vm_binds` too, and in a pod `vm_unbind`. A sandbox with a network namespace needs `vm_network_namespace`.
 
 A pod that a program runs with `FabricDaemonRuntime` can be given more while it runs. These need the capabilities `vm_secrets`, `vm_binds` and `vm_publish` of `fabricd`, and each is refused without its own:
 
@@ -46,7 +48,5 @@ The guest agent decides what a container can ask for. These are refused:
 - pausing, checkpoints, resource updates and statistics
 
 Seccomp profiles, masked paths, `noNewPrivileges` and similar settings have no effect inside the microVM. The shim names the ones it was given in containerd's log.
-
-The network namespace the CRI makes for a sandbox is not connected to the microVM.
 
 `SIGKILL` for the process of a container outside a pod, or of a sandbox, stops its microVM. A signal sent with `--all` reaches the process group the process started in, not one that has moved to another group or session.

@@ -94,6 +94,8 @@ enum WireReq {
         workspace_dir: Option<String>,
         #[n(7)]
         enable_rosetta: bool,
+        #[n(13)]
+        network_namespace: Option<String>,
     },
     #[n(18)]
     VmExec {
@@ -238,6 +240,8 @@ const VM_SECRETS: &str = "vm_secrets";
 const VM_BINDS: &str = "vm_binds";
 /// `VmDetachBind`, and binds below the `/dev` of a container that has its own files.
 const VM_UNBIND: &str = "vm_unbind";
+/// `network_namespace` of `VmBootInteractive`.
+const VM_NETWORK_NAMESPACE: &str = "vm_network_namespace";
 /// `VmPublishPort`.
 const VM_PUBLISH: &str = "vm_publish";
 
@@ -571,7 +575,8 @@ impl FabricDaemonRuntime {
         };
         if !binds.is_empty() || !ports.is_empty() {
             let initrd = build_oci_initramfs(&pulled.layer_blobs, &guest_init_bin, None)?;
-            self.boot_pod(&container_id, kernel, &initrd, None).await?;
+            self.boot_pod(&container_id, kernel, &initrd, None, None)
+                .await?;
             let output = self.run_in(&container_id, spec, &binds, &ports).await;
             self.stop_after_run(&container_id).await;
             return output;
@@ -717,16 +722,18 @@ impl FabricDaemonRuntime {
 
     /// Boot a pod on a root filesystem that is already unpacked, instead of on an image this runtime pulled.
     ///
-    /// The guest has the directory `shared` of the host as `/workspace`.
+    /// The guest has the directory `shared` of the host as `/workspace`, and with `network`, the path of a network namespace of the host, it takes the place of that on its network. Fails with `Unsupported` if `fabricd` cannot do that.
     pub async fn create_pod_from_rootfs(
         &self,
         pod_id: &str,
         rootfs: Rootfs,
         shared: Option<&Path>,
+        network: Option<&Path>,
     ) -> FabricResult<RuntimeHandle> {
         let (kernel, guest_init_bin) = self.boot_files()?;
         let initrd = rootfs.into_initramfs(&guest_init_bin, None)?;
-        self.boot_pod(pod_id, kernel, &initrd, shared).await
+        self.boot_pod(pod_id, kernel, &initrd, shared, network)
+            .await
     }
 
     /// Stop the microVM of a container or pod and drop what was started in it. Does nothing when there is none, and leaves it to be stopped again when `fabricd` could not.
@@ -1075,8 +1082,11 @@ impl FabricDaemonRuntime {
         kernel: &Path,
         initrd: &[u8],
         shared: Option<&Path>,
+        network: Option<&Path>,
     ) -> FabricResult<LiveVm> {
-        self.require_capabilities(&NEEDED).await?;
+        let mut needed = NEEDED.to_vec();
+        needed.extend(network.map(|_| VM_NETWORK_NAMESPACE));
+        self.require_capabilities(&needed).await?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
         let booted = self
             .rpc(&WireReq::VmBootInteractive {
@@ -1089,6 +1099,7 @@ impl FabricDaemonRuntime {
                 runtime_id: Some(self.cfg.runtime_id.clone()),
                 workspace_dir: shared.map(|dir| dir.display().to_string()),
                 enable_rosetta: false,
+                network_namespace: network.map(|path| path.display().to_string()),
             })
             .await
             .and_then(|resp| match resp {
@@ -1121,6 +1132,7 @@ impl FabricDaemonRuntime {
         kernel: &Path,
         initrd: &[u8],
         shared: Option<&Path>,
+        network: Option<&Path>,
     ) -> FabricResult<RuntimeHandle> {
         let entity_id = derive_entity_id(&self.cfg.local_host.0, pod_id.as_bytes())?;
         let runtime_id = RuntimeId::new(&self.cfg.runtime_id)?;
@@ -1132,7 +1144,7 @@ impl FabricDaemonRuntime {
                 )));
             }
         }
-        let booted = self.boot_vm(pod_id, kernel, initrd, shared).await;
+        let booted = self.boot_vm(pod_id, kernel, initrd, shared, network).await;
         {
             let mut live = self.live.lock().await;
             live.booting.remove(pod_id);
@@ -1275,7 +1287,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
                 ))
             })?;
         let initrd = build_oci_initramfs(&layers, &guest_init_bin, None)?;
-        self.boot_pod(pod_id, kernel, &initrd, None).await
+        self.boot_pod(pod_id, kernel, &initrd, None, None).await
     }
 
     /// Start a process in a running pod.
