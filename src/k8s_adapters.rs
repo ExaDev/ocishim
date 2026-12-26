@@ -288,6 +288,9 @@ impl FabricCniPlugin {
     }
 }
 
+/// The source of an `emptyDir` in [`ContainerRuntime::attach_bind_mount`]: a new, empty directory on a file system of its own, which goes with the pod.
+pub const EMPTY_DIR_SOURCE: &str = "separate-sb://emptydir";
+
 /// Complete `1 Pod = 1 microVM` provisioner coordinating `ContainerRuntime`, `FabricCsiPlugin`,
 /// `FabricCniPlugin`, `-EXDEV` separate-sb `emptyDir`, live ConfigMap/Secret swaps, and WAN migration.
 #[derive(Debug)]
@@ -324,7 +327,7 @@ impl<C: ContainerRuntime> K8sPodMicroVmBridge<C> {
             None
         };
         self.runtime
-            .attach_bind_mount(pod_id, "separate-sb://emptydir", "/emptydir")
+            .attach_bind_mount(pod_id, EMPTY_DIR_SOURCE, "/emptydir")
             .await?;
         Ok((handle, net, vol))
     }

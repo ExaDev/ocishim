@@ -27,6 +27,14 @@ Each container has a PID namespace of its own, and an exec starts in that of its
 
 This needs a `fabricd` that reports the capabilities `process_state`, `vm_signal`, `exec_root`, `pid_namespace` and `join_pid_namespace`, and the `fabric-guest-init` that belongs to it. The shim refuses to start a container with any other, which would run it as root, in the files of another container or among its processes.
 
+A pod that a program runs with `FabricDaemonRuntime` can be given more while it runs. These need the capabilities `vm_secrets`, `vm_binds` and `vm_publish` of `fabricd`, and each is refused without its own:
+
+- `update_pod_secrets()` replaces all secrets of the pod at once. Each is a file in `/run/fabric/secrets`, on a `tmpfs` that is never swapped. Every user in the pod can read it.
+- `attach_bind_mount()` mounts a file or directory of the host. The pod can write to it, and cannot move to another host from then on. The source `separate-sb://emptydir` is a new directory that goes with the pod.
+- `publish_port()` offers a port of the pod on the same port of the host's `127.0.0.1`, and with `MeshShared` on that of every host of the fabric.
+
+`containerd-shim-fabric-v2` and `fabric-docker-proxy` do not use them: the shim refuses bind mounts, and the proxy does not pass on the volumes and ports of `docker run`.
+
 The guest agent decides what a container can ask for. These are refused:
 
 - ambient capabilities for a user other than root, since the guest agent only takes capabilities away

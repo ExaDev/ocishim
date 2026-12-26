@@ -54,6 +54,7 @@ pub use initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput
 pub use k8s_adapters::{
     CniPodNetwork, CsiVolumeAttachment, FabricCniPlugin, FabricCsiPlugin, FabricDaemonSetAdapter,
     FabricDrainAction, FabricVirtualKubelet, K8sNodeTopologyLabels, K8sPodMicroVmBridge,
+    EMPTY_DIR_SOURCE,
 };
 pub use k8s_manifests::{
     render_cni_conflist_json, render_csi_driver_yaml, render_fabric_daemonset_yaml,

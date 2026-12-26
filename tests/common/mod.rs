@@ -28,6 +28,9 @@ pub const VM_BOOT_INTERACTIVE: u32 = 17;
 pub const VM_EXEC: u32 = 18;
 pub const VM_SHELL: u32 = 19;
 pub const VM_SIGNAL: u32 = 36;
+pub const VM_REPLACE_SECRETS: u32 = 38;
+pub const VM_ATTACH_BIND: u32 = 39;
+pub const VM_PUBLISH_PORT: u32 = 40;
 
 const STATUS_REPLY: u32 = 0;
 const ACK: u32 = 6;
@@ -38,8 +41,9 @@ const VM_SNAPSHOTTED: u32 = 10;
 const VM_OUTPUT: u32 = 16;
 const GUEST_EXEC: u32 = 18;
 const STREAM_READY: u32 = 19;
+const VM_PORT_PUBLISHED: u32 = 32;
 
-/// What the daemon says it understands, by the names in `fabric-node/src/capabilities.rs`.
+/// What the daemon has to understand to run a pod, by the names in `fabric-node/src/capabilities.rs`.
 pub const CAPABILITIES: [&str; 5] = [
     "process_state",
     "vm_signal",
@@ -47,6 +51,9 @@ pub const CAPABILITIES: [&str; 5] = [
     "pid_namespace",
     "join_pid_namespace",
 ];
+
+/// What it has to understand to give a running pod secrets, bind mounts and published ports.
+pub const GIVING: [&str; 3] = ["vm_secrets", "vm_binds", "vm_publish"];
 
 /// Where the guest agent mounts the directory that `VmBootInteractive` shares, from `fabric-guest-init/src/pid1.rs`.
 const SHARED: &str = "/workspace";
@@ -202,6 +209,8 @@ struct Daemon {
     /// Whether the microVM runs. A shell ends when it stops.
     running: watch::Sender<bool>,
     refuse_stop: Mutex<bool>,
+    /// Whether to refuse what a running microVM is given.
+    refuse_gifts: Mutex<bool>,
     wait: Mutex<Wait>,
     /// The initramfs of each `VmBoot`, read when the request arrives: the runtime removes the file once the run is over.
     boot_initrds: Mutex<Vec<Vec<u8>>>,
@@ -228,11 +237,12 @@ impl FakeFabricd {
             requests: Mutex::default(),
             running: watch::Sender::new(false),
             refuse_stop: Mutex::new(false),
+            refuse_gifts: Mutex::new(false),
             wait: Mutex::new(Wait::Exited(String::new())),
             boot_initrds: Mutex::default(),
             commands: Mutex::default(),
             refuse_signals: Mutex::default(),
-            capabilities: Mutex::new(Some(CAPABILITIES.to_vec())),
+            capabilities: Mutex::new(Some([&CAPABILITIES[..], &GIVING].concat())),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -291,6 +301,11 @@ impl FakeFabricd {
     /// Report these capabilities, or no list at all as a daemon does that is older than it.
     pub fn report(&self, capabilities: Option<Vec<&'static str>>) {
         *self.daemon.capabilities.lock().expect("capabilities") = capabilities;
+    }
+
+    /// Whether to answer `VmReplaceSecrets`, `VmAttachBind` and `VmPublishPort` with an error.
+    pub fn refuse_gifts(&self, refuse: bool) {
+        *self.daemon.refuse_gifts.lock().expect("refuse_gifts") = refuse;
     }
 
     /// Whether to answer `VmStop` with an error and leave the microVM running.
@@ -446,6 +461,24 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                     variant(ACK, 0, |_| {})
                 } else {
                     error("no such microVM")
+                };
+                write_frame(&mut stream, &reply).await;
+            }
+            VM_REPLACE_SECRETS | VM_ATTACH_BIND | VM_PUBLISH_PORT => {
+                let refused = *daemon.refuse_gifts.lock().expect("refuse_gifts");
+                let reply = if refused {
+                    error("the microVM does not take this")
+                } else if op == VM_PUBLISH_PORT {
+                    variant(VM_PORT_PUBLISHED, 2, |e| {
+                        let Value::Int(port) = request.field(1) else {
+                            panic!("no host port in {request:?}");
+                        };
+                        e.u16(u16::try_from(*port).expect("port")).expect("vec");
+                        // The peers that offer the port later.
+                        e.array(1).expect("vec").str("example-peer").expect("vec");
+                    })
+                } else {
+                    variant(ACK, 0, |_| {})
                 };
                 write_frame(&mut stream, &reply).await;
             }
