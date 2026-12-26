@@ -75,7 +75,8 @@ async fn spike_s8_docker_sock_buildkit_tmpfs_merkle_commit_and_stack_bundle() {
         .unwrap();
     assert!(!rec.nested_dockerd_present);
     assert_eq!(rec.effective_loopback_scope, LoopbackScope::Isolated);
-    assert_eq!(rt.pod_secret_gen("clean-build"), Some(1));
+    // The request only declares the secret. Nothing is given to the guest before there is a value.
+    assert_eq!(rt.pod_secret_gen("clean-build"), Some(0));
 
     let exec_h = shim
         .exec_in_container(
