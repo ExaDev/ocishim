@@ -305,8 +305,14 @@ async fn containerd_runs_containers_through_the_shim() {
     for id in ["pod", "web", "db"] {
         let annotation = "--annotation=io.kubernetes.cri.sandbox-id=pod";
         let mut run = vec!["run", "-d", runtime, annotation];
+        let tasks = containerd.ctr(&["tasks", "ls"]).await;
+        let pid = tasks.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next() == Some("pod")).then(|| fields.next().expect("a pid"))
+        });
+        let join = pid.map(|pid| format!("--with-ns=pid:/proc/{pid}/ns/pid"));
         if id == "db" {
-            run.push("--with-ns=pid:/proc/1/ns/pid");
+            run.push(join.as_deref().expect("the sandbox runs"));
         }
         run.extend([IMAGE, id, "serve", id]);
         containerd.ctr(&run).await;

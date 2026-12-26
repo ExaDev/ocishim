@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::task::{
     exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, ShimServer, PATIENCE,
 };
@@ -798,8 +800,8 @@ async fn a_container_has_the_files_of_the_host_that_it_mounts_or_does_not_run() 
 }
 
 #[tokio::test]
-async fn pids_and_connect_answer_with_the_shim_for_every_process() {
-    let shim = Shim::run(Guest::Stay).await;
+async fn a_process_of_the_host_stands_for_the_container_until_it_ends() {
+    let mut shim = Shim::run(Guest::Stay).await;
     let request = api::PidsRequest {
         id: "box".into(),
         ..Default::default()
@@ -812,13 +814,41 @@ async fn pids_and_connect_answer_with_the_shim_for_every_process() {
     let known = shim.client.connect(ctx(), &connect("box")).await;
     let known = known.expect("connect");
     assert_eq!(known.shim_pid, std::process::id());
-    assert_eq!(known.task_pid, known.shim_pid);
+    assert_ne!(known.task_pid, known.shim_pid);
+    assert_eq!(shim.state("").await.pid, known.task_pid);
     assert_eq!(
         pids.processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
         [known.task_pid]
     );
     let unknown = shim.client.connect(ctx(), &connect("other")).await;
     assert_eq!(unknown.expect("connect").task_pid, 0);
+
+    // One that has ended stays in the table of processes until the task is deleted, so that no other gets its pid.
+    let status_of = |pid: u32| {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8(ps.stdout).expect("text")
+    };
+    let stands = |pid| !matches!(status_of(pid).trim_start().chars().next(), None | Some('Z'));
+    assert!(stands(known.task_pid));
+    shim.kill("", 9).await.expect("kill");
+    assert_eq!(shim.events.next().await, "/tasks/exit box box 137");
+    soon(async {
+        while stands(known.task_pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(status_of(known.task_pid).trim_start().starts_with('Z'));
+    shim.delete("").await.expect("delete");
+    soon(async {
+        while !status_of(known.task_pid).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
 
 /// Older versions of containerd call the same methods under the name of version 2.

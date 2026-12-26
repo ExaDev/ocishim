@@ -9,6 +9,7 @@ pub mod proto;
 pub mod rootfs;
 pub mod share;
 pub mod spec;
+pub mod stand_in;
 pub mod stdio;
 pub mod task;
 pub mod ttrpc;

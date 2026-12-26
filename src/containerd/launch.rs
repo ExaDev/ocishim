@@ -1,6 +1,6 @@
 //! The command line containerd runs the shim with.
 //!
-//! `start` binds a socket, leaves a copy of this program serving the task service on it, and prints where it is. `delete` cleans up after a shim that died. `-info` describes the runtime. With no action the program is the copy that serves, and its standard input is the bound socket. The contract is containerd's `core/runtime/v2/README.md` and `pkg/shim`.
+//! `start` binds a socket, leaves a copy of this program serving the task service on it, and prints where it is. `delete` cleans up after a shim that died. `-info` describes the runtime. `stand-in` is a process that stands for a container. With no action the program is the copy that serves, and its standard input is the bound socket. The contract is containerd's `core/runtime/v2/README.md` and `pkg/shim`.
 
 use std::fs::Permissions;
 use std::io::{ErrorKind, Read, Write};
@@ -21,10 +21,14 @@ use super::log::Log;
 use super::proto::{BootstrapParams, BootstrapResult, DeleteResponse, RuntimeInfo, RuntimeVersion};
 use super::rootfs;
 use super::spec::sandbox_of;
+use super::stand_in;
 use super::task::{stop_left_over, TaskService};
 use super::ttrpc;
 use crate::fabricd_runtime::{FabricDaemonConfig, FabricDaemonRuntime};
 use crate::CONTRACT_REVISION;
+
+/// The action with which this program stands for a container.
+const STAND_IN: &str = "stand-in";
 
 /// The runtime name containerd turns into this program's file name.
 pub const RUNTIME: &str = "io.containerd.fabric.v2";
@@ -133,6 +137,9 @@ fn run(flags: &Flags) -> Result<(), String> {
             .encode_to_vec(),
         );
     }
+    if flags.action.as_deref() == Some(STAND_IN) {
+        return stand_in::wait().map_err(|e| format!("read standard input: {e}"));
+    }
     if flags.namespace.is_empty() {
         return Err("shim namespace cannot be empty".into());
     }
@@ -168,6 +175,13 @@ fn fabricd(bundle: &Path) -> FabricDaemonRuntime {
         work_dir: bundle.to_path_buf(),
         ..FabricDaemonConfig::host_default(socket)
     })
+}
+
+/// This program as a process that stands for a container.
+fn stand_in_program() -> std::io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg(STAND_IN);
+    Ok(command)
 }
 
 /// How containerd wants to be told where the shim listens.
@@ -363,7 +377,12 @@ fn serve_task(flags: &Flags, bundle: &Path, log: &Log) -> Result<(), String> {
         let listener = tokio::net::UnixListener::from_std(listener)
             .map_err(|e| format!("take the listening socket: {e}"))?;
         let publisher = Publisher::new(flags.namespace.clone(), events, log.clone());
-        let service = TaskService::new(fabricd(bundle), publisher.clone(), log.clone());
+        let service = TaskService::new(
+            fabricd(bundle),
+            stand_in_program,
+            publisher.clone(),
+            log.clone(),
+        );
         let stopped = service.stopped();
         ttrpc::serve(listener, Arc::new(service), stopped, log.clone()).await;
         publisher.flush().await;

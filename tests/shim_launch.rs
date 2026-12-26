@@ -131,7 +131,8 @@ impl Host {
         result.address
     }
 
-    async fn run_task(&mut self, client: &TaskClient) {
+    /// Run the task `box` and return the pid of what stands for it.
+    async fn run_task(&mut self, client: &TaskClient) -> u32 {
         let create = api::CreateTaskRequest {
             id: "box".into(),
             bundle: self.bundle.path.display().to_string(),
@@ -146,12 +147,25 @@ impl Host {
             id: "box".into(),
             ..Default::default()
         };
-        client
+        let started = client
             .start(with_duration(PATIENCE), &start)
             .await
             .expect("start");
         assert_eq!(self.events.next().await, "/tasks/start box");
+        let command = command_of(started.pid).await;
+        assert!(command.ends_with(" stand-in"), "{command:?}");
+        started.pid
     }
+}
+
+/// The command line of a process, which is empty for one that is not there.
+async fn command_of(pid: u32) -> String {
+    let ps = Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .expect("ps");
+    String::from_utf8_lossy(&ps.stdout).trim().to_string()
 }
 
 async fn delete_and_shut_down(client: &TaskClient) {
@@ -270,13 +284,20 @@ async fn delete_cleans_up_after_a_shim_that_was_killed() {
     let mut host = host().await;
     let address = host.start().await;
     let client = connect(&address).await;
-    host.run_task(&client).await;
+    let stand_in = host.run_task(&client).await;
     let killed = Command::new("kill")
         .args(["-9", &host.servers[0].to_string()])
         .status()
         .await
         .expect("kill");
     assert!(killed.success());
+    // Nothing stands for a container that no shim has.
+    soon(async {
+        while command_of(stand_in).await.ends_with(" stand-in") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert!(host.fabricd.is_running());
     assert!(socket_of(&address).exists());
 

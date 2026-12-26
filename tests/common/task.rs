@@ -174,7 +174,12 @@ impl ShimServer {
             ..FabricDaemonConfig::host_default(fabricd.socket.clone())
         });
         let publisher = Publisher::new("test-ns".into(), Some(events_socket), Log::none());
-        let service = TaskService::new(runtime, publisher, Log::none());
+        let service = TaskService::new(
+            runtime,
+            || Ok(std::process::Command::new("cat")),
+            publisher,
+            Log::none(),
+        );
         let socket = dir.join("shim.sock");
         let listener = UnixListener::bind(&socket).expect("bind shim");
         let stopped = service.stopped();

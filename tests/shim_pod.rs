@@ -133,6 +133,21 @@ impl Pod {
         assert_eq!(self.event().await, format!("/tasks/start {id}"));
     }
 
+    /// The configuration of a container that is to have the PID namespace of the container `id`.
+    async fn pids_of(&self, id: &str) -> serde_json::Value {
+        let request = api::StateRequest {
+            id: id.into(),
+            ..Default::default()
+        };
+        let state = self
+            .shim
+            .client
+            .state(ctx(), &request)
+            .await
+            .expect("state");
+        json!([{"type": "pid", "path": format!("/proc/{}/ns/pid", state.pid)}])
+    }
+
     /// What an exec in the container `id` sees of the processes in the guest, itself left out.
     async fn processes(&mut self, id: &str) -> Vec<String> {
         let exec_id = format!("ps-{}", self.shells().len());
@@ -459,11 +474,11 @@ async fn an_exec_signals_the_processes_of_its_container_and_no_other() {
     assert!(pod.is_task_running("db").await);
 }
 
-/// What the CRI plugin of containerd writes for `shareProcessNamespace`. The path names the process of the shim, which stands for the sandbox.
+/// What the CRI plugin of containerd writes for `shareProcessNamespace`.
 #[tokio::test]
 async fn containers_that_share_the_process_namespace_of_their_pod_see_each_other() {
     let mut pod = Pod::running().await;
-    let shared = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+    let shared = pod.pids_of("pod").await;
     pod.run_in("web", &["serve", "web"], shared.clone()).await;
     pod.run_in("db", &["serve", "db"], shared).await;
     pod.run("apart", &["serve", "apart"]).await;
@@ -483,12 +498,39 @@ async fn containers_that_share_the_process_namespace_of_their_pod_see_each_other
     assert_eq!(pids(&exec), (&Value::Null, web.field(7)));
 }
 
+/// What the CRI plugin of containerd writes for an ephemeral container with a target.
+#[tokio::test]
+async fn a_container_joins_the_process_namespace_of_the_one_it_names() {
+    let mut pod = Pod::running().await;
+    pod.run("web", &["serve", "web"]).await;
+    pod.run("db", &["serve", "db"]).await;
+    let target = pod.pids_of("web").await;
+    pod.run_in("debug", &["look"], target).await;
+    assert_eq!(pod.processes("debug").await, ["look", "serve web"]);
+    assert_eq!(pod.processes("db").await, ["serve db"]);
+
+    // This process stands for no container.
+    let path = format!("/proc/{}/ns/pid", std::process::id());
+    let bundle = pod.bundle("lost", &["look"]);
+    bundle.change(|config| {
+        config["linux"]["namespaces"] = json!([{"type": "pid", "path": path}]);
+    });
+    pod.create_in(&bundle, "lost").await.expect("create");
+    assert_eq!(pod.event().await, "/tasks/create lost ");
+    match pod.try_start("lost", "").await {
+        Err(ttrpc::Error::RpcStatus(status)) => {
+            assert_eq!(status.code(), Code::FAILED_PRECONDITION);
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 /// What the CRI plugin of containerd writes for `hostPID`, whose host is the microVM.
 #[tokio::test]
 async fn a_pod_in_the_process_namespace_of_its_host_has_that_of_the_microvm() {
     let mut pod = Pod::none().await;
     pod.run_in("pod", &["pause"], json!([])).await;
-    let joined = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+    let joined = pod.pids_of("pod").await;
     pod.run_in("web", &["serve", "web"], joined).await;
     pod.run_in("db", &["serve", "db"], json!([])).await;
     let [sandbox, _, db] = pod.shells().try_into().expect("three processes");
