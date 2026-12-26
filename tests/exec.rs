@@ -4,23 +4,24 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, Wait,
-    CAPABILITIES, SNAPSHOT_ROOT, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC, VM_ID, VM_SHELL,
-    VM_SNAPSHOT, VM_STOP, VM_WAIT,
+    CAPABILITIES, GIVING, SNAPSHOT_ROOT, VM_ATTACH_BIND, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC,
+    VM_ID, VM_PUBLISH_PORT, VM_REPLACE_SECRETS, VM_SHELL, VM_SNAPSHOT, VM_STOP, VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
 };
 use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::runtime::ArtifactRoot;
-use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, LoopbackScope};
+use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, FabricResult, LoopbackScope};
 use ocishim::{
     captured_process_state, ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig,
     FabricDaemonRuntime, MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec,
+    EMPTY_DIR_SOURCE,
 };
 
 const KERNEL: &[u8] = b"kernel";
@@ -609,29 +610,193 @@ async fn results_go_with_their_pod() {
     assert!(host.runtime.take_exec(second).await.is_none());
 }
 
-/// These need control requests `fabricd` does not offer, so they must say so instead of succeeding in memory.
-#[tokio::test]
-async fn what_fabricd_cannot_do_is_unsupported() {
-    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
-    let rt = &host.runtime;
-    for (what, result) in [
+/// Everything a running pod is given.
+async fn give(rt: &FabricDaemonRuntime, pod_id: &str) -> [(&'static str, FabricResult<()>); 3] {
+    [
+        ("vm_binds", rt.attach_bind_mount(pod_id, "/a", "/b").await),
         (
-            "bind mount",
-            rt.attach_bind_mount("pod-1", "/a", "/b").await,
+            "vm_publish",
+            rt.publish_port(pod_id, 80, LoopbackScope::Isolated).await,
         ),
         (
-            "port",
-            rt.publish_port("pod-1", 80, LoopbackScope::Isolated).await,
-        ),
-        (
-            "secrets",
-            rt.update_pod_secrets("pod-1", [("k".into(), vec![1])].into())
+            "vm_secrets",
+            rt.update_pod_secrets(pod_id, [("k".into(), vec![1])].into())
                 .await,
         ),
-    ] {
-        let err = result.expect_err(what);
-        assert!(matches!(err, FabricError::Unsupported(_)), "{what}: {err}");
+    ]
+}
+
+/// The requests that give a running pod something.
+fn gifts(host: &Host) -> usize {
+    [VM_ATTACH_BIND, VM_PUBLISH_PORT, VM_REPLACE_SECRETS]
+        .iter()
+        .map(|op| host.fabricd.requests(*op).len())
+        .sum()
+}
+
+#[tokio::test]
+async fn secrets_replace_those_of_the_running_pod() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let secrets = [
+        ("tls.key".to_string(), vec![0, 0xff]),
+        ("token".to_string(), b"v2".to_vec()),
+    ];
+    host.runtime
+        .update_pod_secrets("pod-1", secrets.into())
+        .await
+        .expect("secrets");
+
+    let secret = |name: &str, value: &[u8]| {
+        Value::Map(vec![
+            (Value::Int(0), text(name)),
+            (Value::Int(1), Value::Bytes(value.to_vec())),
+        ])
+    };
+    let files = Value::Array(vec![secret("tls.key", &[0, 0xff]), secret("token", b"v2")]);
+    let [request] = &host.fabricd.requests(VM_REPLACE_SECRETS)[..] else {
+        panic!("not one request");
+    };
+    assert_eq!(request.fields, [text(VM_ID), files]);
+}
+
+#[tokio::test]
+async fn a_bind_mount_reaches_the_running_pod() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    host.runtime
+        .attach_bind_mount("pod-1", "/srv/data", "/data")
+        .await
+        .expect("bind mount");
+
+    let [request] = &host.fabricd.requests(VM_ATTACH_BIND)[..] else {
+        panic!("not one request");
+    };
+    let expected = [
+        text(VM_ID),
+        text("/srv/data"),
+        text("/data"),
+        Value::Bool(false),
+    ];
+    assert_eq!(request.fields[..4], expected);
+    assert_eq!(request.field(4), &Value::Null);
+}
+
+/// An `emptyDir` is a directory of the host for this pod alone, which any user in the pod can write to and which goes with the pod.
+#[tokio::test]
+async fn an_empty_dir_is_there_until_the_pod_stops() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let before = work_files(&host);
+    for target in ["/emptydir", "/scratch"] {
+        host.runtime
+            .attach_bind_mount("pod-1", EMPTY_DIR_SOURCE, target)
+            .await
+            .expect("emptyDir");
     }
+
+    let sources: Vec<PathBuf> = host
+        .fabricd
+        .requests(VM_ATTACH_BIND)
+        .iter()
+        .map(|request| match request.field(1) {
+            Value::Text(source) => PathBuf::from(source),
+            other => panic!("the source {other:?}"),
+        })
+        .collect();
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(sources.len(), 2);
+    assert_ne!(sources[0], sources[1]);
+    for source in &sources {
+        assert!(source.starts_with(host.dir.path()));
+        assert_eq!(std::fs::read_dir(source).expect("directory").count(), 0);
+        assert_eq!(mode(source), 0o777);
+        // Another user of the host cannot get to it.
+        assert_eq!(mode(source.parent().expect("parent")), 0o700);
+        std::fs::write(source.join("file"), "x").expect("write");
+    }
+
+    host.runtime.stop_container_vm("pod-1").await.expect("stop");
+    assert!(work_files(&host) < before);
+    assert!(sources.iter().all(|source| !source.exists()));
+}
+
+#[tokio::test]
+async fn a_port_is_published_with_its_scope() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let scopes = [LoopbackScope::Isolated, LoopbackScope::MeshShared];
+    for scope in scopes {
+        host.runtime
+            .publish_port("pod-1", 8080, scope)
+            .await
+            .expect("port");
+    }
+
+    let sent: Vec<Vec<Value>> = host
+        .fabricd
+        .requests(VM_PUBLISH_PORT)
+        .into_iter()
+        .map(|request| request.fields)
+        .collect();
+    let expected = |scope| {
+        vec![
+            text(VM_ID),
+            Value::Int(8080),
+            Value::Int(8080),
+            Value::Int(scope),
+        ]
+    };
+    assert_eq!(sent, [expected(0), expected(1)]);
+}
+
+/// A daemon that does not know a request must not be sent it, but it still runs pods.
+#[tokio::test]
+async fn a_daemon_without_a_capability_is_not_sent_its_request() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    let older = CAPABILITIES.to_vec();
+    host.fabricd.report(Some(older.clone()));
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    let created = host.runtime.create_pod_microvm("pod-1", &image).await;
+    created.expect("create pod");
+
+    for (needed, result) in give(&host.runtime, "pod-1").await {
+        let err = result.expect_err(needed);
+        assert!(
+            matches!(&err, FabricError::Unsupported(message) if message.contains(needed)),
+            "{needed}: {err}"
+        );
+    }
+    assert_eq!(gifts(&host), 0);
+
+    for only in &GIVING {
+        let mut some = older.clone();
+        some.push(only);
+        host.fabricd.report(Some(some));
+        for (needed, result) in give(&host.runtime, "pod-1").await {
+            assert_eq!(result.is_ok(), needed == *only, "{needed} with {only}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_the_daemon_refuses_is_an_error() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd.refuse_gifts(true);
+    for (what, result) in give(&host.runtime, "pod-1").await {
+        let err = result.expect_err(what).to_string();
+        assert!(err.contains("does not take this"), "{what}: {err}");
+    }
+    assert_eq!(gifts(&host), 3);
+    for (what, result) in give(&host.runtime, "pod-2").await {
+        let err = result.expect_err(what);
+        assert!(matches!(err, FabricError::NotFound(_)), "{what}: {err}");
+    }
+    assert_eq!(gifts(&host), 3);
 }
 
 /// The console `fabric-guest-init` writes: framed lines, with kernel messages between them.

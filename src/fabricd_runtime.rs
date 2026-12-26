@@ -1,13 +1,14 @@
 //! Real Tier-C [`ContainerRuntime`] backed by `fabricd`'s local Unix control socket
 //! (`DaemonControlReq::Status`, `VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
-//! `VmSnapshot`, `VmStop`, `VmSignal`).
+//! `VmSnapshot`, `VmStop`, `VmSignal`, `VmReplaceSecrets`, `VmAttachBind`, `VmPublishPort`).
 //!
 //! Preserves Tier C isolation: encodes/decodes the exact `minicbor` wire contract of
 //! `fabric-node::daemon` over `tokio::net::UnixStream` without depending on `fabric-node` or
-//! `fabric-vmm`. Every capability not wired to a real live guest dataplane returns
-//! `FabricError::Unsupported` rather than silently succeeding in memory.
+//! `fabric-vmm`. What the daemon does not report as a capability is refused with
+//! `FabricError::Unsupported`, never sent to it or done in memory only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,7 @@ use crate::guest_exec::{
     GuestCommand, PidNamespace, TerminalSize,
 };
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
+use crate::k8s_adapters::EMPTY_DIR_SOURCE;
 use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
 
 /// Subset of `fabric_node::daemon::DaemonControlReq` matching its exact CBOR variant indices.
@@ -149,9 +151,83 @@ enum WireReq {
         #[n(3)]
         all: bool,
     },
+    #[n(38)]
+    VmReplaceSecrets {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        secrets: Vec<SecretFileWire>,
+    },
+    /// Its field 4, the root directory of a container, is left out: a pod of this runtime has only that of the guest.
+    #[n(39)]
+    VmAttachBind {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        source: String,
+        #[n(2)]
+        target: String,
+        #[n(3)]
+        read_only: bool,
+    },
+    #[n(40)]
+    VmPublishPort {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        host_port: u16,
+        #[n(2)]
+        guest_port: u16,
+        #[n(3)]
+        scope: LoopbackScopeWire,
+    },
 }
 
-/// The names of what this runtime sends that an older `fabricd` would skip: the state of a process, `VmSignal` with the ids it takes, and the root and PID namespace of a command.
+/// Wire mirror of `fabric_schema::guest_rpc::SecretFile`. Its `Debug` form does not have the value.
+#[derive(Clone, Encode)]
+#[cbor(map)]
+struct SecretFileWire {
+    #[n(0)]
+    name: String,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    value: Vec<u8>,
+}
+
+impl std::fmt::Debug for SecretFileWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFileWire")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wire mirror of `LoopbackScope`.
+#[derive(Debug, Clone, Copy, Encode)]
+#[cbor(index_only)]
+enum LoopbackScopeWire {
+    #[n(0)]
+    Isolated,
+    #[n(1)]
+    MeshShared,
+}
+
+impl From<LoopbackScope> for LoopbackScopeWire {
+    fn from(scope: LoopbackScope) -> Self {
+        match scope {
+            LoopbackScope::Isolated => Self::Isolated,
+            LoopbackScope::MeshShared => Self::MeshShared,
+        }
+    }
+}
+
+/// `VmReplaceSecrets`.
+const VM_SECRETS: &str = "vm_secrets";
+/// `VmAttachBind`.
+const VM_BINDS: &str = "vm_binds";
+/// `VmPublishPort`.
+const VM_PUBLISH: &str = "vm_publish";
+
+/// The names of what this runtime sends to run a pod that an older `fabricd` would skip: the state of a process, `VmSignal` with the ids it takes, and the root and PID namespace of a command.
 const NEEDED: [&str; 5] = [
     "process_state",
     "vm_signal",
@@ -231,6 +307,9 @@ enum WireResp {
     },
     #[n(19)]
     StreamReady,
+    /// Its fields are the port and the peers that offer it only once they are reached.
+    #[n(32)]
+    VmPortPublished,
 }
 
 /// A microVM this runtime booted, and the initramfs file written for it.
@@ -238,6 +317,8 @@ enum WireResp {
 struct LiveVm {
     vm_id_hex: String,
     initrd_path: PathBuf,
+    /// Directories of this host that hold its `emptyDir` volumes.
+    empty_dirs: Vec<PathBuf>,
 }
 
 /// The microVMs by container or pod id, and the processes started in them that no one has taken yet.
@@ -502,6 +583,7 @@ impl FabricDaemonRuntime {
             LiveVm {
                 vm_id_hex: vm_id_hex.clone(),
                 initrd_path: initrd_path.clone(),
+                empty_dirs: Vec::new(),
             },
         );
 
@@ -573,6 +655,11 @@ impl FabricDaemonRuntime {
                 .vms
                 .insert(container_id.to_string(), vm);
             return Err(e);
+        }
+        for dir in &vm.empty_dirs {
+            std::fs::remove_dir_all(dir).map_err(|e| {
+                FabricError::Transport(format!("remove emptyDir '{}': {e}", dir.display()))
+            })?;
         }
         std::fs::remove_file(&vm.initrd_path).map_err(|e| {
             FabricError::Transport(format!("remove initrd '{}': {e}", vm.initrd_path.display()))
@@ -680,8 +767,8 @@ impl FabricDaemonRuntime {
         }
     }
 
-    /// Fail with `Unsupported` unless `fabricd` reports everything in [`NEEDED`]. It skips a field it does not know, and would run a command as root, in another container's files or among its processes.
-    async fn require_capabilities(&self) -> FabricResult<()> {
+    /// Fail with `Unsupported` unless `fabricd` reports everything in `needed`. It skips a field it does not know, and without [`NEEDED`] would run a command as root, in another container's files or among its processes.
+    async fn require_capabilities(&self, needed: &[&str]) -> FabricResult<()> {
         let known = match self.rpc(&WireReq::Status).await? {
             WireResp::Status(status) => status.capabilities.unwrap_or_default(),
             WireResp::Error { message } => {
@@ -693,12 +780,50 @@ impl FabricDaemonRuntime {
                 )))
             }
         };
-        match NEEDED.iter().find(|name| !known.iter().any(|k| k == *name)) {
+        match needed.iter().find(|name| !known.iter().any(|k| k == *name)) {
             Some(name) => Err(FabricError::Unsupported(format!(
                 "this fabricd does not report the capability '{name}'"
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Send a request that needs `capability` and that `fabricd` answers with nothing but whether it did it.
+    async fn give(&self, capability: &str, request: &WireReq) -> FabricResult<()> {
+        self.require_capabilities(&[capability]).await?;
+        match self.rpc(request).await? {
+            WireResp::Ack | WireResp::VmPortPublished => Ok(()),
+            WireResp::Error { message } => Err(FabricError::Transport(format!(
+                "fabricd {capability}: {message}"
+            ))),
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected {capability} response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Make a directory of this host for an `emptyDir` of a running pod. It is removed once the pod has stopped.
+    async fn empty_dir(&self, pod_id: &str) -> FabricResult<PathBuf> {
+        let mut live = self.live.lock().await;
+        let vm = live
+            .vms
+            .get_mut(pod_id)
+            .ok_or_else(|| FabricError::NotFound(format!("no live microVM for '{pod_id}'")))?;
+        let name = format!("emptydir-{}-{}", vm.vm_id_hex, vm.empty_dirs.len());
+        let dir = self.cfg.work_dir.join(name);
+        let volume = dir.join("volume");
+        let failed = |e: std::io::Error| {
+            FabricError::Transport(format!("make emptyDir '{}': {e}", volume.display()))
+        };
+        // Any user of the pod may write to the volume, and no other user of the host gets past its parent.
+        let private = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        private.map_err(failed)?;
+        vm.empty_dirs.push(dir);
+        std::fs::create_dir(&volume).map_err(failed)?;
+        // Unlike the mode of a new directory, this is not cut down by the umask.
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o777))
+            .map_err(failed)?;
+        Ok(volume)
     }
 
     /// The id `fabricd` gave the microVM of a pod.
@@ -788,7 +913,7 @@ impl FabricDaemonRuntime {
         initrd: &[u8],
         shared: Option<&Path>,
     ) -> FabricResult<LiveVm> {
-        self.require_capabilities().await?;
+        self.require_capabilities(&NEEDED).await?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
         let booted = self
             .rpc(&WireReq::VmBootInteractive {
@@ -816,6 +941,7 @@ impl FabricDaemonRuntime {
             Ok(vm_id_hex) => Ok(LiveVm {
                 vm_id_hex,
                 initrd_path,
+                empty_dirs: Vec::new(),
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&initrd_path);
@@ -1018,31 +1144,53 @@ impl ContainerRuntime for FabricDaemonRuntime {
         })
     }
 
-    async fn attach_bind_mount(&self, pod_id: &str, _src: &str, _dst: &str) -> FabricResult<()> {
-        Err(FabricError::Unsupported(format!(
-            "live bind mounts for pod '{pod_id}' require virtiofs socket wiring in fabricd"
-        )))
+    /// Mount `src`, an absolute path of the host of `fabricd` or [`EMPTY_DIR_SOURCE`], at `dst` in a running pod, which can write to it. The pod stays on this host from then on.
+    async fn attach_bind_mount(&self, pod_id: &str, src: &str, dst: &str) -> FabricResult<()> {
+        let vm_id_hex = self.vm_of(pod_id).await?;
+        let source = if src == EMPTY_DIR_SOURCE {
+            self.empty_dir(pod_id).await?.display().to_string()
+        } else {
+            src.to_string()
+        };
+        let request = WireReq::VmAttachBind {
+            vm_id_hex,
+            source,
+            target: dst.to_string(),
+            read_only: false,
+        };
+        self.give(VM_BINDS, &request).await
     }
 
+    /// Offer `port` of a running pod on the same port of `127.0.0.1` of this host, or with `MeshShared` of every host of the fabric, until the pod ends. A host that `fabricd` cannot reach offers it once it can.
     async fn publish_port(
         &self,
         pod_id: &str,
-        _port: u16,
-        _scope: LoopbackScope,
+        port: u16,
+        scope: LoopbackScope,
     ) -> FabricResult<()> {
-        Err(FabricError::Unsupported(format!(
-            "live port publishing for pod '{pod_id}' requires fabric-proxy/overwire socket wiring"
-        )))
+        let request = WireReq::VmPublishPort {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            host_port: port,
+            guest_port: port,
+            scope: scope.into(),
+        };
+        self.give(VM_PUBLISH, &request).await
     }
 
+    /// Replace all secrets of a running pod with `secrets`. Its programs read each as the file of that name in `/run/fabric/secrets`, a `tmpfs` that is never swapped, and see the old set or the new one, never a mix.
     async fn update_pod_secrets(
         &self,
         pod_id: &str,
-        _secrets: BTreeMap<String, Vec<u8>>,
+        secrets: BTreeMap<String, Vec<u8>>,
     ) -> FabricResult<()> {
-        Err(FabricError::Unsupported(format!(
-            "live secret updates for pod '{pod_id}' require guest tmpfs secret agent"
-        )))
+        let request = WireReq::VmReplaceSecrets {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            secrets: secrets
+                .into_iter()
+                .map(|(name, value)| SecretFileWire { name, value })
+                .collect(),
+        };
+        self.give(VM_SECRETS, &request).await
     }
 
     async fn commit_merkle(&self, pod_id: &str) -> FabricResult<Digest32> {
