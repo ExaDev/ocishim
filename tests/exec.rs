@@ -5,6 +5,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
@@ -19,9 +20,9 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::runtime::ArtifactRoot;
 use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, FabricResult, LoopbackScope};
 use ocishim::{
-    captured_process_state, ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig,
-    FabricDaemonRuntime, MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec,
-    EMPTY_DIR_SOURCE,
+    captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
+    ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig, FabricDaemonRuntime,
+    MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec, EMPTY_DIR_SOURCE,
 };
 
 const KERNEL: &[u8] = b"kernel";
@@ -797,6 +798,71 @@ async fn what_the_daemon_refuses_is_an_error() {
         assert!(matches!(err, FabricError::NotFound(_)), "{what}: {err}");
     }
     assert_eq!(gifts(&host), 3);
+}
+
+/// `fabricd` replaces the whole set, so a second secret must not take the first away.
+#[tokio::test]
+async fn a_buildkit_secret_is_added_to_those_before_it() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    let runtime = Arc::new(host.runtime);
+    let shim = ContainerdShimFabricV2::new(Arc::clone(&runtime));
+    let secret = |id: &str| BuildkitSecretSpec {
+        id: id.into(),
+        target_path: format!("/run/secrets/{id}"),
+        nlink: 1,
+        nosuid: true,
+        nodev: true,
+        noexec: true,
+        tmpfs_unshared: true,
+        excluded_from_layer2: true,
+    };
+    let request = DockerRunRequest {
+        container_id: "build".into(),
+        image_ref: "app:v1".into(),
+        bind_mounts: Vec::new(),
+        published_ports: Vec::new(),
+        secrets: vec![secret("a"), secret("b")],
+        loopback_scope: None,
+    };
+    shim.create_and_start(request.clone()).await.expect("start");
+    let sent = || -> Vec<Vec<(Value, Value)>> {
+        let requests = host.fabricd.requests(VM_REPLACE_SECRETS);
+        let sets = requests.iter().map(|request| match request.field(1) {
+            Value::Array(files) => files
+                .iter()
+                .map(|file| match file {
+                    Value::Map(fields) => (fields[0].1.clone(), fields[1].1.clone()),
+                    other => panic!("the secret {other:?}"),
+                })
+                .collect(),
+            other => panic!("the secrets {other:?}"),
+        });
+        sets.collect()
+    };
+    // The request has no values, so there is nothing to give yet.
+    assert!(sent().is_empty());
+
+    for (id, value) in [("a", b"1"), ("b", b"2"), ("a", b"3")] {
+        shim.mount_buildkit_secret("build", secret(id), value.to_vec())
+            .await
+            .expect("secret");
+    }
+    let file = |id: &str, value: &[u8]| (text(id), Value::Bytes(value.to_vec()));
+    let expected = [
+        vec![file("a", b"1")],
+        vec![file("a", b"1"), file("b", b"2")],
+        vec![file("a", b"3"), file("b", b"2")],
+    ];
+    assert_eq!(sent(), expected);
+    assert!(!format!("{shim:?}").contains("[51]"), "a value is in Debug");
+
+    // A new container with the same id does not get those of the old one.
+    runtime.stop_container_vm("build").await.expect("stop");
+    shim.create_and_start(request).await.expect("start again");
+    shim.mount_buildkit_secret("build", secret("b"), b"4".to_vec())
+        .await
+        .expect("secret");
+    assert_eq!(sent()[3], [file("b", b"4")]);
 }
 
 /// The console `fabric-guest-init` writes: framed lines, with kernel messages between them.

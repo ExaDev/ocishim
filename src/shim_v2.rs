@@ -98,6 +98,19 @@ pub struct ShimContainerRecord {
 pub struct ContainerdShimFabricV2<C: ContainerRuntime> {
     runtime: Arc<C>,
     containers: Mutex<BTreeMap<String, ShimContainerRecord>>,
+    /// Held while a microVM is given secrets, so that no update is made from an older set.
+    secrets: tokio::sync::Mutex<GivenSecrets>,
+}
+
+/// The secrets of each container by id. The runtime only replaces the whole set. The `Debug` form does not have the values.
+#[derive(Default)]
+struct GivenSecrets(BTreeMap<String, BTreeMap<String, Vec<u8>>>);
+
+impl std::fmt::Debug for GivenSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.0.iter().map(|(id, set)| (id, set.keys()));
+        f.debug_map().entries(names).finish()
+    }
 }
 
 impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
@@ -105,6 +118,7 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
         Self {
             runtime,
             containers: Mutex::new(BTreeMap::new()),
+            secrets: tokio::sync::Mutex::default(),
         }
     }
 
@@ -113,7 +127,7 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
     }
 
     /// Resolve image, validate BuildKit secrets, spawn microVM (no nested dockerd), bind `-v` overlays,
-    /// and publish ports defaulting to `LoopbackScope::Isolated`.
+    /// and publish ports defaulting to `LoopbackScope::Isolated`. The secrets of `req` have no values, which [`Self::mount_buildkit_secret`] gives.
     pub async fn create_and_start(
         &self,
         req: DockerRunRequest,
@@ -127,22 +141,12 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
             .runtime
             .create_pod_microvm(&req.container_id, &artifact)
             .await?;
+        // An earlier container with this id can have left some.
+        self.secrets.lock().await.0.remove(&req.container_id);
 
         for (src, dst) in &req.bind_mounts {
             self.runtime
                 .attach_bind_mount(&req.container_id, src, dst)
-                .await?;
-        }
-
-        let mut sec_map = BTreeMap::new();
-        let mut sec_paths = Vec::with_capacity(req.secrets.len());
-        for sec in &req.secrets {
-            sec_map.insert(sec.id.clone(), sec.target_path.as_bytes().to_vec());
-            sec_paths.push(sec.target_path.clone());
-        }
-        if !sec_map.is_empty() {
-            self.runtime
-                .update_pod_secrets(&req.container_id, sec_map)
                 .await?;
         }
 
@@ -158,7 +162,7 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
             handle,
             effective_loopback_scope: scope,
             nested_dockerd_present: false,
-            buildkit_secret_paths: sec_paths,
+            buildkit_secret_paths: Vec::new(),
         };
         let mut map = self
             .containers
@@ -168,6 +172,7 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
         Ok(rec)
     }
 
+    /// Give a running container `value` as the secret `secret.id`, in place of an earlier one with that id. It keeps its other secrets.
     pub async fn mount_buildkit_secret(
         &self,
         container_id: &str,
@@ -175,11 +180,13 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
         value: Vec<u8>,
     ) -> FabricResult<()> {
         secret.validate()?;
-        let mut sec_map = BTreeMap::new();
-        sec_map.insert(secret.id.clone(), value);
+        let mut given = self.secrets.lock().await;
+        let mut set = given.0.get(container_id).cloned().unwrap_or_default();
+        set.insert(secret.id, value);
         self.runtime
-            .update_pod_secrets(container_id, sec_map)
+            .update_pod_secrets(container_id, set.clone())
             .await?;
+        given.0.insert(container_id.to_string(), set);
         let mut map = self
             .containers
             .lock()
@@ -189,7 +196,9 @@ impl<C: ContainerRuntime> ContainerdShimFabricV2<C> {
                 ShimAdapterError::UnknownContainer(container_id.into()).to_string(),
             )
         })?;
-        rec.buildkit_secret_paths.push(secret.target_path);
+        if !rec.buildkit_secret_paths.contains(&secret.target_path) {
+            rec.buildkit_secret_paths.push(secret.target_path);
+        }
         Ok(())
     }
 
