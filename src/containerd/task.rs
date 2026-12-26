@@ -1,9 +1,10 @@
 //! The `containerd.task.v2.Task` and `containerd.task.v3.Task` services, which have the same methods and messages.
 //!
-//! A task is one microVM, or one container of a pod in the microVM of the pod's sandbox. Its first process and every exec are streams of the guest agent. The microVM stops when the first process of its task or sandbox ends. Processes have no pid on the host, so the shim's own stands for all of them.
+//! A task is one microVM, or one container of a pod in the microVM of the pod's sandbox. Its first process and every exec are streams of the guest agent. The microVM stops when the first process of its task or sandbox ends. Its processes have no pid on the host, so that of a [`super::stand_in`] is reported for all of a container.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command as HostCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -24,6 +25,7 @@ use super::proto::{
 use super::rootfs;
 use super::share::{guest_root, Share};
 use super::spec::{self, Command, Pids, Place};
+use super::stand_in::StandIn;
 use super::stdio::{Input, Output, StdioPaths};
 use super::ttrpc::{Code, Service};
 use crate::fabricd_runtime::{FabricDaemonRuntime, HostBind};
@@ -63,6 +65,8 @@ struct Process {
     container_id: String,
     /// Empty for the container's own process.
     exec_id: String,
+    /// What stands for the container on the host.
+    stand_in: Arc<StandIn>,
     command: Command,
     stdio: StdioPaths,
     /// Held while the process starts.
@@ -80,10 +84,17 @@ struct Process {
 }
 
 impl Process {
-    fn new(container_id: String, exec_id: String, command: Command, stdio: StdioPaths) -> Self {
+    fn new(
+        container_id: String,
+        exec_id: String,
+        stand_in: Arc<StandIn>,
+        command: Command,
+        stdio: StdioPaths,
+    ) -> Self {
         Self {
             container_id,
             exec_id,
+            stand_in,
             command,
             stdio,
             starting: Mutex::new(()),
@@ -94,6 +105,11 @@ impl Process {
             input: Mutex::new(None),
             stdin_closed: watch::Sender::new(false),
         }
+    }
+
+    /// The pid that is reported for it.
+    fn pid(&self) -> u32 {
+        self.stand_in.pid()
     }
 
     fn state(&self) -> State {
@@ -164,6 +180,8 @@ struct Tasks {
 
 struct Shared {
     runtime: FabricDaemonRuntime,
+    /// The program that stands for a container.
+    stand_in: fn() -> std::io::Result<HostCommand>,
     events: Publisher,
     log: Log,
     tasks: Mutex<Tasks>,
@@ -175,9 +193,16 @@ struct Shared {
 pub struct TaskService(Arc<Shared>);
 
 impl TaskService {
-    pub fn new(runtime: FabricDaemonRuntime, events: Publisher, log: Log) -> Self {
+    /// `stand_in` gives the program to run on the host for as long as a container is there. It has to end with its standard input.
+    pub fn new(
+        runtime: FabricDaemonRuntime,
+        stand_in: fn() -> std::io::Result<HostCommand>,
+        events: Publisher,
+        log: Log,
+    ) -> Self {
         Self(Arc::new(Shared {
             runtime,
+            stand_in,
             events,
             log,
             tasks: Mutex::default(),
@@ -230,10 +255,6 @@ impl Service for TaskService {
             )),
         }
     }
-}
-
-fn pid() -> u32 {
-    std::process::id()
 }
 
 fn not_found(what: impl std::fmt::Display) -> Status {
@@ -339,10 +360,12 @@ impl Shared {
             }
         }
         let created = self.place(&request).await;
+        let pid;
         {
             let mut tasks = self.tasks.lock().await;
             tasks.creating.remove(&request.id);
             let task = created?;
+            pid = task.init.pid();
             // The sandbox ends the containers it finds here, and its files go with its bundle.
             if task.vm.closing.load(Ordering::SeqCst) {
                 return Err(no_sandbox(&task.vm.owner));
@@ -360,9 +383,9 @@ impl Shared {
                 terminal: request.terminal,
             }),
             checkpoint: String::new(),
-            pid: pid(),
+            pid,
         });
-        Ok(CreateTaskResponse { pid: pid() })
+        Ok(CreateTaskResponse { pid })
     }
 
     /// Put a container's files where it runs: in a microVM of its own, or in that of its sandbox.
@@ -381,6 +404,9 @@ impl Shared {
                 gone: watch::Sender::new(false),
             }),
         };
+        let stand_in = (self.stand_in)()
+            .map_err(|e| Status::new(Code::Unknown, format!("find this program: {e}")))
+            .and_then(StandIn::start)?;
         let tree = {
             let (root, mounts) = (container.root.clone(), request.rootfs.clone());
             blocking(move || rootfs::read(&root, &mounts)).await?
@@ -409,6 +435,7 @@ impl Shared {
             init: Arc::new(Process::new(
                 request.id.clone(),
                 String::new(),
+                Arc::new(stand_in),
                 container.command,
                 StdioPaths {
                     stdin: request.stdin.clone(),
@@ -472,7 +499,19 @@ impl Shared {
         match task.pids {
             Pids::Guest => Ok(PidNamespace::Guest),
             Pids::Own => Ok(PidNamespace::Own),
-            Pids::Sandbox => pids_with(&self.task(&task.vm.owner).await?.init),
+            Pids::Of(pid) => {
+                let tasks = self.tasks.lock().await;
+                let mut pod = tasks.tasks.values();
+                let named =
+                    pod.find(|other| other.init.pid() == pid && Arc::ptr_eq(&other.vm, &task.vm));
+                let named = named.ok_or_else(|| {
+                    Status::new(
+                        Code::FailedPrecondition,
+                        format!("process {pid} stands for no container of the pod"),
+                    )
+                })?;
+                pids_with(&named.init)
+            }
         }
     }
 
@@ -522,6 +561,7 @@ impl Shared {
             let process = Process::new(
                 request.id.clone(),
                 request.exec_id.clone(),
+                Arc::clone(&task.init.stand_in),
                 command,
                 StdioPaths {
                     stdin: request.stdin,
@@ -584,18 +624,19 @@ impl Shared {
         if request.exec_id.is_empty() {
             self.events.publish(&TaskStart {
                 container_id: request.id,
-                pid: pid(),
+                pid: process.pid(),
             });
         } else {
             self.events.publish(&TaskExecStarted {
                 container_id: request.id,
                 exec_id: request.exec_id,
-                pid: pid(),
+                pid: process.pid(),
             });
         }
         if let Some(stdin) = stdin {
             tokio::spawn(Arc::clone(self).feed(Arc::clone(&process), stdin));
         }
+        let pid = process.pid();
         tokio::spawn(Arc::clone(self).supervise(
             task,
             Arc::clone(&process),
@@ -603,7 +644,7 @@ impl Shared {
             stdout,
             stderr,
         ));
-        Ok(StartResponse { pid: pid() })
+        Ok(StartResponse { pid })
     }
 
     /// Copy standard input from the client to the guest until either is done.
@@ -728,10 +769,13 @@ impl Shared {
             } else {
                 process.exec_id.clone()
             },
-            pid: pid(),
+            pid: process.pid(),
             exit_status: code,
             exited_at: Some(at.into()),
         });
+        if process.exec_id.is_empty() {
+            process.stand_in.end();
+        }
         process.input.lock().await.take();
     }
 
@@ -849,7 +893,7 @@ impl Shared {
         Ok(StateResponse {
             id: request.id,
             bundle: task.bundle.display().to_string(),
-            pid: pid(),
+            pid: process.pid(),
             status: status.into(),
             stdin: process.stdio.stdin.clone(),
             stdout: process.stdio.stdout.clone(),
@@ -1023,14 +1067,14 @@ impl Shared {
         if request.exec_id.is_empty() {
             self.events.publish(&TaskDelete {
                 container_id: request.id,
-                pid: pid(),
+                pid: process.pid(),
                 exit_status,
                 exited_at,
                 id: String::new(),
             });
         }
         Ok(DeleteResponse {
-            pid: pid(),
+            pid: process.pid(),
             exit_status,
             exited_at,
         })
@@ -1069,10 +1113,10 @@ impl Shared {
     }
 
     async fn pids(&self, request: ContainerRequest) -> Result<PidsResponse, Status> {
-        self.task(&request.id).await?;
+        let task = self.task(&request.id).await?;
         Ok(PidsResponse {
             processes: vec![ProcessInfo {
-                pid: pid(),
+                pid: task.init.pid(),
                 info: None,
             }],
         })
@@ -1080,10 +1124,10 @@ impl Shared {
 
     async fn connect(&self, request: ContainerRequest) -> Result<ConnectResponse, Status> {
         // A shim that has no such task yet is still connected to.
-        let known = self.task(&request.id).await.is_ok();
+        let task = self.task(&request.id).await;
         Ok(ConnectResponse {
-            shim_pid: pid(),
-            task_pid: if known { pid() } else { 0 },
+            shim_pid: std::process::id(),
+            task_pid: task.map_or(0, |task| task.init.pid()),
             version: String::new(),
         })
     }

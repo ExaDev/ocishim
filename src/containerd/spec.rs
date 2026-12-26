@@ -218,8 +218,8 @@ pub enum Pids {
     Guest,
     /// One of its own.
     Own,
-    /// That of the sandbox of its pod.
-    Sandbox,
+    /// That of the container that this process of the host stands for.
+    Of(u32),
 }
 
 /// A container's configuration, checked.
@@ -234,6 +234,19 @@ pub struct Container {
     pub binds: Vec<HostBind>,
     /// Settings that restrict or tune the container and have no effect in the microVM.
     pub not_applied: Vec<String>,
+}
+
+/// The process whose PID namespace is at `path`.
+fn process_of(path: &str) -> Result<u32, Status> {
+    path.strip_prefix("/proc/")
+        .and_then(|path| path.strip_suffix("/ns/pid"))
+        .and_then(|pid| pid.parse().ok())
+        .ok_or_else(|| {
+            Status::new(
+                Code::Unimplemented,
+                format!("joining the pid namespace '{path}': only that of a process can be joined"),
+            )
+        })
 }
 
 /// Read and check the `config.json` in `bundle`, which is that of the container `id`.
@@ -324,7 +337,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
                 pids = if path.is_empty() {
                     Pids::Own
                 } else {
-                    Pids::Sandbox
+                    Pids::Of(process_of(path)?)
                 };
             }
             let applies = match &place {
@@ -339,7 +352,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
                         ),
                     ))
                 }
-                // The path names a process of the shim's, whichever container it is that containerd means, so it is taken to be the sandbox. Apart from its files and processes it has nothing of its own.
+                // Apart from its files and processes it has nothing of its own.
                 Place::Pod { .. } => !path.is_empty() || is_pid || r#type == "mount",
             };
             if !applies {
@@ -665,7 +678,7 @@ mod tests {
     #[test]
     fn what_the_container_cannot_do_without_is_refused() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 10] = [
+        let cases: [(&str, Change); 11] = [
             ("ambient capabilities of a user", |c| {
                 c["process"]["user"]["uid"] = json!(1000);
                 c["process"]["capabilities"]["ambient"] = json!(["CAP_NET_BIND_SERVICE"]);
@@ -695,6 +708,10 @@ mod tests {
             ("PID namespace of a sandbox", |c| {
                 c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "box"});
                 c["linux"]["namespaces"] = json!([{"type": "pid", "path": "/proc/1/ns/pid"}]);
+            }),
+            ("PID namespace of no process", |c| {
+                c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
+                c["linux"]["namespaces"] = json!([{"type": "pid", "path": "/run/pidns/a"}]);
             }),
             ("device", |c| {
                 c["linux"]["devices"] = json!([{"path": "/dev/fuse", "type": "c"}]);
@@ -740,8 +757,8 @@ mod tests {
             (pod.clone(), Pids::Own, vec!["linux.namespaces.ipc".into()])
         );
         assert_eq!(
-            place("pod", json!([{"type": "pid", "path": "/proc/1/ns/pid"}])),
-            (pod.clone(), Pids::Sandbox, vec![])
+            place("pod", json!([{"type": "pid", "path": "/proc/42/ns/pid"}])),
+            (pod.clone(), Pids::Of(42), vec![])
         );
         assert_eq!(place("pod", json!([])), (pod, Pids::Guest, vec![]));
         assert_eq!(
