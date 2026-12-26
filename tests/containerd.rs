@@ -32,6 +32,10 @@ fn guests(args: &[String]) -> Guest {
             exit_code: 7,
         },
         Some("cat") => Guest::Echo { exit_code: 0 },
+        Some("holds") => Guest::Holds {
+            path: args[1].clone(),
+            content: args[2].clone(),
+        },
         _ => Guest::Stay,
     }
 }
@@ -355,20 +359,29 @@ async fn containerd_runs_containers_through_the_shim() {
         .await;
     assert_eq!(containerd.bundles(), Vec::<PathBuf>::new());
 
+    let host = containerd.dir.path().join("host");
+    std::fs::create_dir(&host).expect("directory");
+    std::fs::write(host.join("conf"), "of the host").expect("write");
+    let mount = |options: &str| {
+        format!(
+            "--mount=type=bind,src={},dst=/data,options={options}",
+            host.display()
+        )
+    };
+    let run = ["holds", "/data/conf", "of the host"];
+    let mounted = mount("rbind:ro");
+    let args = [
+        &["run", "--rm", runtime, &mounted, IMAGE, "mounts"],
+        &run[..],
+    ]
+    .concat();
+    containerd.ctr(&args).await;
     // Refused by the shim, and reported by containerd with the shim's own words.
-    let refused = containerd
-        .command(&[
-            "run",
-            "--rm",
-            runtime,
-            "--mount=type=bind,src=/etc,dst=/data,options=rbind:ro",
-            IMAGE,
-            "three",
-            "print",
-        ])
-        .await;
+    let shared = mount("rbind:rshared");
+    let args = [&["run", "--rm", runtime, &shared, IMAGE, "three"], &run[..]].concat();
+    let refused = containerd.command(&args).await;
     assert!(!refused.status.success());
     let errors = String::from_utf8_lossy(&refused.stderr);
-    assert!(errors.contains("host files cannot be mounted"), "{errors}");
+    assert!(errors.contains("the option 'rshared'"), "{errors}");
     containerd.process.kill().await.expect("stop containerd");
 }

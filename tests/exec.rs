@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use common::{
     attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, Wait,
-    CAPABILITIES, GIVING, SNAPSHOT_ROOT, VM_ATTACH_BIND, VM_BOOT, VM_BOOT_INTERACTIVE, VM_EXEC,
-    VM_ID, VM_PUBLISH_PORT, VM_REPLACE_SECRETS, VM_SHELL, VM_SNAPSHOT, VM_STOP, VM_WAIT,
+    CAPABILITIES, GIVING, SNAPSHOT_ROOT, VM_ATTACH_BIND, VM_BOOT, VM_BOOT_INTERACTIVE,
+    VM_DETACH_BIND, VM_EXEC, VM_ID, VM_PUBLISH_PORT, VM_REPLACE_SECRETS, VM_SHELL, VM_SNAPSHOT,
+    VM_STOP, VM_WAIT,
 };
 use fabric_schema::exec::{
     DroppedCapabilities, ResourceLimit, SelfSyscallState, SignalState, StdioMode,
@@ -21,7 +22,7 @@ use fabric_schema::runtime::ArtifactRoot;
 use fabric_traits::{ContainerRuntime, ExecSpec, FabricError, FabricResult, LoopbackScope};
 use ocishim::{
     captured_process_state, BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest,
-    ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig, FabricDaemonRuntime,
+    ExecEvent, ExecOutput, ExecProcess, FabricDaemonConfig, FabricDaemonRuntime, HostBind,
     MockOciRegistryServer, OciPullPolicy, OciRegistryClient, RunCommandSpec, EMPTY_DIR_SOURCE,
 };
 
@@ -679,6 +680,35 @@ async fn a_bind_mount_reaches_the_running_pod() {
     ];
     assert_eq!(request.fields[..4], expected);
     assert_eq!(request.field(4), &Value::Null);
+}
+
+#[tokio::test]
+async fn a_bind_mount_of_a_container_is_taken_away_again() {
+    let host = host_with_pod(Guest::Echo { exit_code: 0 }).await;
+    let bind = HostBind {
+        source: "/srv/data".into(),
+        target: "/data".into(),
+        read_only: true,
+    };
+    let runtime = &host.runtime;
+    runtime
+        .attach_bind("pod-1", &bind, None)
+        .await
+        .expect("mount");
+    runtime
+        .detach_bind("pod-1", "/data", None)
+        .await
+        .expect("unmount");
+    let detached = runtime.detach_bind("pod-1", "/data", None).await;
+    assert!(detached.is_err(), "it is not there any more");
+
+    let [attach] = &host.fabricd.requests(VM_ATTACH_BIND)[..] else {
+        panic!("not one request");
+    };
+    assert_eq!(attach.field(3), &Value::Bool(true));
+    let detach = &host.fabricd.requests(VM_DETACH_BIND)[0];
+    assert_eq!(detach.fields[..2], [text(VM_ID), text("/data")]);
+    assert_eq!(detach.field(2), &Value::Null);
 }
 
 /// An `emptyDir` is a directory of the host for this pod alone, which any user in the pod can write to and which goes with the pod.
