@@ -420,7 +420,9 @@ impl Shared {
             .await?;
         } else {
             let shared = vm.share.as_ref().map(Share::dir);
-            self.boot(&request.id, &bundle, tree, shared).await?;
+            let network = container.network.as_deref();
+            self.boot(&request.id, &bundle, tree, shared, network)
+                .await?;
         }
         if let Err(e) = self.attach(&vm.owner, &container).await {
             if matches!(container.place, Place::Pod { .. }) {
@@ -521,9 +523,10 @@ impl Shared {
         bundle: &Path,
         tree: Rootfs,
         shared: Option<&Path>,
+        network: Option<&Path>,
     ) -> Result<(), Status> {
         self.runtime
-            .create_pod_from_rootfs(id, tree, shared)
+            .create_pod_from_rootfs(id, tree, shared, network)
             .await?;
         let vm_id = self.runtime.vm_of(id).await?;
         if let Err(e) = std::fs::write(bundle.join(VM_ID_FILE), vm_id) {

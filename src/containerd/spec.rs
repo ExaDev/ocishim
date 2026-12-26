@@ -227,6 +227,8 @@ pub enum Pids {
 pub struct Container {
     pub place: Place,
     pub pids: Pids,
+    /// Path of the network namespace that the microVM takes the place of, which only a sandbox can have.
+    pub network: Option<PathBuf>,
     pub command: Command,
     /// Where the container's root filesystem is, or is to be mounted.
     pub root: PathBuf,
@@ -330,6 +332,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
         not_applied.push("hostname".into());
     }
     let mut pids = Pids::Guest;
+    let mut network = None;
     if let Some(linux) = config.linux {
         for Namespace { r#type, path } in &linux.namespaces {
             let is_pid = r#type == "pid";
@@ -342,7 +345,11 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
             }
             let applies = match &place {
                 Place::Alone | Place::Sandbox if path.is_empty() => true,
-                // One that is there already is the pod's network namespace on the host.
+                // It is there already, with the address of the pod.
+                Place::Sandbox if r#type == "network" => {
+                    network = Some(PathBuf::from(path));
+                    true
+                }
                 Place::Sandbox if !is_pid => false,
                 Place::Alone | Place::Sandbox => {
                     return Err(Status::new(
@@ -372,6 +379,7 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     Ok(Container {
         place,
         pids,
+        network,
         command,
         root: bundle.join(root.path),
         binds,
@@ -729,21 +737,29 @@ mod tests {
     #[test]
     fn a_container_of_a_pod_shares_the_namespaces_it_names() {
         let place = |sandbox: &str, namespaces: Value| {
+            let has_network = namespaces.to_string().contains("network");
             let container = check(|c| {
                 c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": sandbox});
                 c["linux"] = json!({"namespaces": namespaces});
                 c["process"]["noNewPrivileges"] = json!(false);
             })
             .unwrap();
+            assert_eq!(
+                container.network,
+                (sandbox == "box" && has_network).then(|| PathBuf::from("/run/netns/a"))
+            );
             (container.place, container.pids, container.not_applied)
         };
         let network = json!({"type": "network", "path": "/run/netns/a"});
         assert_eq!(
-            place("box", json!([{"type": "pid"}, network])),
+            place(
+                "box",
+                json!([{"type": "pid"}, network, {"type": "ipc", "path": "/run/ipcns/a"}])
+            ),
             (
                 Place::Sandbox,
                 Pids::Own,
-                vec!["linux.namespaces.network".into()]
+                vec!["linux.namespaces.ipc".into()]
             )
         );
         let pod = Place::Pod {
