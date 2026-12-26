@@ -68,6 +68,15 @@ impl Bundle {
         std::fs::write(self.path.join("config.json"), config.to_string()).expect("config");
     }
 
+    /// Change the configuration that is there.
+    pub fn change(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.path.join("config.json");
+        let config = std::fs::read(&path).expect("config");
+        let mut config = serde_json::from_slice(&config).expect("json");
+        change(&mut config);
+        std::fs::write(path, config.to_string()).expect("config");
+    }
+
     /// Make this the container `id` of the pod `sandbox`, or the sandbox itself, as the CRI plugin of containerd does.
     pub fn join_pod(&self, sandbox: &str, args: &[&str]) {
         self.configure(|config| {

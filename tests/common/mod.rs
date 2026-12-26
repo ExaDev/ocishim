@@ -31,6 +31,7 @@ pub const VM_SIGNAL: u32 = 36;
 pub const VM_REPLACE_SECRETS: u32 = 38;
 pub const VM_ATTACH_BIND: u32 = 39;
 pub const VM_PUBLISH_PORT: u32 = 40;
+pub const VM_DETACH_BIND: u32 = 57;
 
 const STATUS_REPLY: u32 = 0;
 const ACK: u32 = 6;
@@ -54,6 +55,12 @@ pub const CAPABILITIES: [&str; 5] = [
 
 /// What it has to understand to give a running pod secrets, bind mounts and published ports.
 pub const GIVING: [&str; 3] = ["vm_secrets", "vm_binds", "vm_publish"];
+
+/// What it has to understand to take a bind mount away from a running microVM.
+pub const UNBINDING: &str = "vm_unbind";
+
+/// A target at which no guest mounts anything.
+pub const REFUSED_TARGET: &str = "/refused";
 
 /// Where the guest agent mounts the directory that `VmBootInteractive` shares, from `fabric-guest-init/src/pid1.rs`.
 const SHARED: &str = "/workspace";
@@ -202,6 +209,13 @@ struct Running {
     signals: mpsc::UnboundedSender<i128>,
 }
 
+/// A file or directory of the host at a path of the microVM, or of a container that has the directory `root` there.
+struct Bind {
+    root: Value,
+    target: String,
+    source: PathBuf,
+}
+
 /// What the daemon remembers between connections.
 struct Daemon {
     guest: Guest,
@@ -218,6 +232,8 @@ struct Daemon {
     commands: Mutex<BTreeMap<Vec<u8>, Running>>,
     /// How many signals to refuse as a guest does that has not started the command yet.
     refuse_signals: Mutex<u32>,
+    /// What of the host is mounted, in the order in which that was done.
+    binds: Mutex<Vec<Bind>>,
     /// The capabilities it reports, or none if it is older than the list.
     capabilities: Mutex<Option<Vec<&'static str>>>,
 }
@@ -242,7 +258,8 @@ impl FakeFabricd {
             boot_initrds: Mutex::default(),
             commands: Mutex::default(),
             refuse_signals: Mutex::default(),
-            capabilities: Mutex::new(Some([&CAPABILITIES[..], &GIVING].concat())),
+            binds: Mutex::default(),
+            capabilities: Mutex::new(Some([&CAPABILITIES[..], &GIVING, &[UNBINDING]].concat())),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -303,7 +320,13 @@ impl FakeFabricd {
         *self.daemon.capabilities.lock().expect("capabilities") = capabilities;
     }
 
-    /// Whether to answer `VmReplaceSecrets`, `VmAttachBind` and `VmPublishPort` with an error.
+    /// The targets of what of the host is mounted, in the order in which that was done.
+    pub fn bound(&self) -> Vec<String> {
+        let binds = self.daemon.binds.lock().expect("binds");
+        binds.iter().map(|bind| bind.target.clone()).collect()
+    }
+
+    /// Whether to answer `VmReplaceSecrets`, `VmAttachBind`, `VmDetachBind` and `VmPublishPort` with an error.
     pub fn refuse_gifts(&self, refuse: bool) {
         *self.daemon.refuse_gifts.lock().expect("refuse_gifts") = refuse;
     }
@@ -458,16 +481,19 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                 let reply = if refused {
                     error("the microVM does not stop")
                 } else if daemon.running.send_replace(false) {
+                    daemon.binds.lock().expect("binds").clear();
                     variant(ACK, 0, |_| {})
                 } else {
                     error("no such microVM")
                 };
                 write_frame(&mut stream, &reply).await;
             }
-            VM_REPLACE_SECRETS | VM_ATTACH_BIND | VM_PUBLISH_PORT => {
+            VM_REPLACE_SECRETS | VM_ATTACH_BIND | VM_DETACH_BIND | VM_PUBLISH_PORT => {
                 let refused = *daemon.refuse_gifts.lock().expect("refuse_gifts");
                 let reply = if refused {
                     error("the microVM does not take this")
+                } else if let Err(message) = change_binds(&daemon, &request) {
+                    error(message)
                 } else if op == VM_PUBLISH_PORT {
                     variant(VM_PORT_PUBLISHED, 2, |e| {
                         let Value::Int(port) = request.field(1) else {
@@ -610,23 +636,82 @@ fn act_on_processes(daemon: &Daemon, pids: Option<&Vec<u8>>, guest: Guest) -> Gu
     }
 }
 
-/// What a command sees at the absolute `path` when its request names this `root`: a file of the initramfs without one, and one of the shared directory below it.
+/// Do what a `VmAttachBind` or `VmDetachBind` asks for, and nothing for any other request.
+fn change_binds(daemon: &Daemon, request: &Request) -> Result<(), &'static str> {
+    let mut binds = daemon.binds.lock().expect("binds");
+    match (request.op, request.field(1), request.field(2)) {
+        (VM_ATTACH_BIND, Value::Text(source), Value::Text(target)) => {
+            let root = request.field(4).clone();
+            if let Value::Text(root) = &root {
+                let dir = shared_dir(daemon, root);
+                assert!(dir.is_dir(), "the guest refuses the root {dir:?}");
+            }
+            if target == REFUSED_TARGET {
+                return Err("the guest cannot mount this");
+            }
+            binds.push(Bind {
+                root,
+                target: target.clone(),
+                source: source.into(),
+            });
+        }
+        (VM_DETACH_BIND, Value::Text(target), root) => {
+            let last = binds
+                .iter()
+                .rposition(|bind| bind.target == *target && bind.root == *root);
+            binds.remove(last.ok_or("nothing is mounted there")?);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The last request that started the microVM.
+fn boot(daemon: &Daemon) -> Request {
+    let requests = daemon.requests.lock().expect("request log");
+    let boot = requests.iter().rev().find(|r| r.op == VM_BOOT_INTERACTIVE);
+    boot.expect("a running microVM").clone()
+}
+
+/// Where the directory `root` of the guest, which is in the shared one, is on the host.
+fn shared_dir(daemon: &Daemon, root: &str) -> PathBuf {
+    let below = Path::new(root)
+        .strip_prefix(SHARED)
+        .expect("a root in the shared directory");
+    match boot(daemon).field(6) {
+        Value::Text(shared) => Path::new(shared).join(below),
+        other => panic!("the microVM shares {other:?}"),
+    }
+}
+
+/// What a command sees at the absolute `path` when its request names this `root`: a file of the host if that is mounted there, or else one of the initramfs without a root, and one of the shared directory below it.
 fn file_in_guest(daemon: &Daemon, root: &Value, path: &str) -> Option<Vec<u8>> {
-    let boot = {
-        let requests = daemon.requests.lock().expect("request log");
-        let boot = requests.iter().rev().find(|r| r.op == VM_BOOT_INTERACTIVE);
-        boot.expect("a running microVM").clone()
+    let bound = {
+        let binds = daemon.binds.lock().expect("binds");
+        let of_root = binds.iter().rev().filter(|bind| bind.root == *root);
+        of_root
+            .filter_map(|bind| {
+                let below = Path::new(path).strip_prefix(&bind.target).ok()?;
+                // Joining an empty path would add a slash, which a file cannot have.
+                let is_target = below.as_os_str().is_empty();
+                Some(if is_target {
+                    bind.source.clone()
+                } else {
+                    bind.source.join(below)
+                })
+            })
+            .next()
     };
+    if let Some(bound) = bound {
+        return std::fs::read(bound).ok();
+    }
     let path = path.strip_prefix('/').expect("an absolute path");
-    match (root, boot.field(1), boot.field(6)) {
-        (Value::Null, Value::Text(initrd), _) => {
+    match (root, boot(daemon).field(1)) {
+        (Value::Null, Value::Text(initrd)) => {
             file_in_cpio(&std::fs::read(initrd).expect("initramfs"), path)
         }
-        (Value::Text(root), _, Value::Text(shared)) => {
-            let below = Path::new(root)
-                .strip_prefix(SHARED)
-                .expect("a root in the shared directory");
-            let root = Path::new(shared).join(below);
+        (Value::Text(root), _) => {
+            let root = shared_dir(daemon, root);
             assert!(root.is_dir(), "the guest refuses the root {root:?}");
             std::fs::read(root.join(path)).ok()
         }

@@ -8,8 +8,8 @@ use common::task::{
     exec_spec, open_stdin, soon, Bundle, EventServer, OutputFifo, ShimServer, PATIENCE,
 };
 use common::{
-    attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value,
-    VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_STOP,
+    attributes, ints, numbered, text, texts, variables, FakeFabricd, Guest, Value, REFUSED_TARGET,
+    VM_ATTACH_BIND, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_STOP,
 };
 use containerd_shim_protos::api;
 use containerd_shim_protos::protobuf::{Message, MessageField};
@@ -751,7 +751,7 @@ async fn what_does_not_fit_the_state_of_a_task_is_refused_by_its_code() {
 async fn a_container_the_microvm_cannot_honour_is_refused_before_boot() {
     let mut shim = shim(Guest::Stay).await;
     shim.bundle.configure(|config| {
-        config["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind"]}]);
+        config["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rshared"]}]);
     });
     refused(
         shim.client.create(ctx(), &shim.create_request()).await,
@@ -760,6 +760,41 @@ async fn a_container_the_microvm_cannot_honour_is_refused_before_boot() {
     assert!(shim.fabricd.requests(VM_BOOT_INTERACTIVE).is_empty());
     shim.bundle.configure(|_| {});
     shim.create(shim.create_request()).await;
+}
+
+#[tokio::test]
+async fn a_container_has_the_files_of_the_host_that_it_mounts_or_does_not_run() {
+    let holds = Guest::Holds {
+        path: "/data/conf".into(),
+        content: "of the host".into(),
+    };
+    let mut shim = shim(holds).await;
+    let host = shim.bundle.path.join("host");
+    std::fs::create_dir(&host).expect("directory");
+    std::fs::write(host.join("conf"), "of the host").expect("write");
+    let mount = |target: &str| json!([{"destination": target, "type": "bind", "source": "host", "options": ["bind"]}]);
+
+    shim.bundle.change(|c| c["mounts"] = mount(REFUSED_TARGET));
+    let request = shim.create_request();
+    let created = shim.client.create(ctx(), &request).await;
+    assert!(created.is_err());
+    assert_eq!(shim.fabricd.requests(VM_BOOT_INTERACTIVE).len(), 1);
+    assert!(!shim.fabricd.is_running());
+
+    shim.bundle.change(|c| c["mounts"] = mount("/data"));
+    shim.create(request).await;
+    let [_, attached] = &shim.fabricd.requests(VM_ATTACH_BIND)[..] else {
+        panic!("not one request for each container");
+    };
+    // It has the files of the guest, so no root of its own.
+    let source = text(host.to_str().expect("text"));
+    assert_eq!(
+        attached.fields[1..4],
+        [source, text("/data"), Value::Bool(false)]
+    );
+    assert_eq!(attached.field(4), &Value::Null);
+    shim.start().await;
+    assert_eq!(shim.events.next().await, "/tasks/exit box box 0");
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use super::proto::Status;
 use super::share::guest_root;
 use super::ttrpc::Code;
+use crate::fabricd_runtime::HostBind;
 use crate::guest_exec::{GuestCommand, TerminalSize, DEFAULT_TERMINAL};
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +40,7 @@ struct Mount {
     destination: String,
     #[serde(default)]
     r#type: String,
+    source: Option<PathBuf>,
     #[serde(default)]
     options: Vec<String>,
 }
@@ -228,13 +230,15 @@ pub struct Container {
     pub command: Command,
     /// Where the container's root filesystem is, or is to be mounted.
     pub root: PathBuf,
+    /// The files and directories of the host that it has, in the order in which they are mounted.
+    pub binds: Vec<HostBind>,
     /// Settings that restrict or tune the container and have no effect in the microVM.
     pub not_applied: Vec<String>,
 }
 
 /// Read and check the `config.json` in `bundle`, which is that of the container `id`.
 ///
-/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, bind mounts, devices, hooks, or a namespace to join, except those of its pod and, for a sandbox, the ones that are not a PID namespace.
+/// Fails with `Unimplemented` for a configuration the container could not run correctly without: ambient capabilities for a user other than root, filesystems of the host other than by a bind mount, mounts that are to pass between the container and the host, devices, hooks, or a namespace to join, except those of its pod and, for a sandbox, the ones that are not a PID namespace.
 pub fn load_container(bundle: &Path, id: &str) -> Result<Container, Status> {
     container(bundle, id, load(bundle)?)
 }
@@ -282,17 +286,20 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
     };
     let (command, mut not_applied) = command(process, none, guest_root)?;
 
-    if let Some(mount) = config.mounts.iter().find(|mount| {
-        mount.options.iter().any(|o| o == "bind" || o == "rbind")
-            || !GUEST_FILESYSTEMS.contains(&mount.r#type.as_str())
-    }) {
-        return Err(Status::new(
-            Code::Unimplemented,
-            format!(
-                "the {} mount at '{}': host files cannot be mounted into the microVM",
-                mount.r#type, mount.destination
-            ),
-        ));
+    let mut binds = Vec::new();
+    for mount in config.mounts {
+        let is_bind = |option: &String| option == "bind" || option == "rbind";
+        if mount.r#type == "bind" || mount.options.iter().any(is_bind) {
+            binds.push(bind(bundle, mount, &mut not_applied)?);
+        } else if !GUEST_FILESYSTEMS.contains(&mount.r#type.as_str()) {
+            return Err(Status::new(
+                Code::Unimplemented,
+                format!(
+                    "the {} mount at '{}': the microVM can only be given files and directories of the host",
+                    mount.r#type, mount.destination
+                ),
+            ));
+        }
     }
     if config
         .hooks
@@ -354,7 +361,40 @@ fn container(bundle: &Path, id: &str, mut config: Config) -> Result<Container, S
         pids,
         command,
         root: bundle.join(root.path),
+        binds,
         not_applied,
+    })
+}
+
+/// Read a bind mount. What it asks for that has no effect is added to `not_applied`.
+fn bind(bundle: &Path, mount: Mount, not_applied: &mut Vec<String>) -> Result<HostBind, Status> {
+    let target = mount.destination;
+    let source = mount.source.ok_or_else(|| {
+        Status::new(
+            Code::InvalidArgument,
+            format!("the bind mount at '{target}' has no source"),
+        )
+    })?;
+    let mut read_only = false;
+    for option in mount.options {
+        match option.as_str() {
+            "ro" | "rro" => read_only = true,
+            "rw" | "rrw" => read_only = false,
+            // What is mounted on one side later stays there, as these ask for.
+            "bind" | "rbind" | "private" | "rprivate" => {}
+            "shared" | "rshared" | "slave" | "rslave" | "idmap" | "ridmap" => {
+                return Err(Status::new(
+                    Code::Unimplemented,
+                    format!("the option '{option}' of the bind mount at '{target}': the microVM has mounts of its own"),
+                ))
+            }
+            _ => not_applied.push(format!("mounts.{target}.{option}")),
+        }
+    }
+    Ok(HostBind {
+        source: bundle.join(source),
+        target,
+        read_only,
     })
 }
 
@@ -625,13 +665,19 @@ mod tests {
     #[test]
     fn what_the_container_cannot_do_without_is_refused() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 8] = [
+        let cases: [(&str, Change); 10] = [
             ("ambient capabilities of a user", |c| {
                 c["process"]["user"]["uid"] = json!(1000);
                 c["process"]["capabilities"]["ambient"] = json!(["CAP_NET_BIND_SERVICE"]);
             }),
-            ("bind mount", |c| {
-                c["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind"]}]);
+            ("mounts that the host makes later", |c| {
+                c["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind", "rslave"]}]);
+            }),
+            ("mounts for the host", |c| {
+                c["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind", "rshared"]}]);
+            }),
+            ("other owners of the files", |c| {
+                c["mounts"] = json!([{"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind", "idmap"]}]);
             }),
             ("other filesystem", |c| {
                 c["mounts"] =
@@ -702,11 +748,38 @@ mod tests {
             place("box", json!([])),
             (Place::Sandbox, Pids::Guest, vec![])
         );
-        let mounted = check(|c| {
-            c["annotations"] = json!({"io.kubernetes.cri.sandbox-id": "pod"});
-            c["mounts"] = json!([{"destination": "/data", "type": "bind", "options": ["rbind"]}]);
-        });
-        assert!(matches!(mounted, Err(Status { code: 12, .. })));
+    }
+
+    #[test]
+    fn files_of_the_host_are_read_in_order_and_an_option_without_effect_is_named() {
+        let container = check(|c| {
+            c["mounts"] = json!([
+                {"destination": "/proc", "type": "proc", "source": "proc"},
+                {"destination": "/data", "type": "bind", "source": "/srv", "options": ["rbind", "rprivate", "rw"]},
+                {"destination": "/data/conf", "type": "none", "source": "conf", "options": ["nosuid", "bind", "ro"]},
+                {"destination": "/last", "type": "bind", "source": "/last", "options": ["ro", "rw"]},
+                {"destination": "/all", "type": "bind", "source": "/all", "options": ["rro"]}
+            ]);
+        })
+        .unwrap();
+        let bind = |source: &str, target: &str, read_only| HostBind {
+            source: source.into(),
+            target: target.into(),
+            read_only,
+        };
+        assert_eq!(
+            container.binds,
+            [
+                bind("/srv", "/data", false),
+                bind("/bundle/conf", "/data/conf", true),
+                bind("/last", "/last", false),
+                bind("/all", "/all", true),
+            ]
+        );
+        assert_eq!(
+            container.not_applied[1..],
+            ["mounts./data/conf.nosuid", "linux.maskedPaths"]
+        );
     }
 
     /// The last of each kind, whose numbers are `RLIMIT_RTTIME` and `CAP_CHECKPOINT_RESTORE` in Linux.
@@ -750,7 +823,10 @@ mod tests {
     #[test]
     fn a_malformed_configuration_is_an_invalid_argument() {
         type Change = fn(&mut Value);
-        let cases: [(&str, Change); 7] = [
+        let cases: [(&str, Change); 8] = [
+            ("bind mount without a source", |c| {
+                c["mounts"] = json!([{"destination": "/data", "type": "bind"}]);
+            }),
             ("limit", |c| {
                 c["process"]["rlimits"] = json!([{"type": "RLIMIT_LUCK", "soft": 1, "hard": 1}]);
             }),

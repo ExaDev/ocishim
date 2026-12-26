@@ -25,7 +25,9 @@ The containers of a pod share the microVM of the pod's sandbox, which the `io.ku
 
 Each container has a PID namespace of its own, and an exec starts in that of its container. It sees the processes of the container and no others, and the end of the container's first process ends them all. The kernel protects that first process from signals it does not handle, except `SIGKILL` and `SIGSTOP`, as it does under other runtimes. The containers of a pod with `shareProcessNamespace` have the PID namespace of the sandbox instead, so what one of them leaves running when its first process ends, or has moved to another process group, runs until the pod ends. With `hostPID` the containers have that of the microVM. An ephemeral container that targets another (`kubectl debug --target`) gets that of the sandbox, not of its target: containerd names the target by its pid, and the shim reports its own for every process.
 
-This needs a `fabricd` that reports the capabilities `process_state`, `vm_signal`, `exec_root`, `pid_namespace` and `join_pid_namespace`, and the `fabric-guest-init` that belongs to it. The shim refuses to start a container with any other, which would run it as root, in the files of another container or among its processes.
+A container has the bind mounts of its configuration before its first process starts, read-only ones included. Files the container changes in the others are changed on the host. A pod with one cannot move to another host until the last container that has any is deleted. The microVM has mounts of its own, so what is mounted later on one side does not appear on the other, and a container that asks for that with a shared or slave mount is refused.
+
+This needs a `fabricd` that reports the capabilities `process_state`, `vm_signal`, `exec_root`, `pid_namespace` and `join_pid_namespace`, and the `fabric-guest-init` that belongs to it. The shim refuses to start a container with any other, which would run it as root, in the files of another container or among its processes. A container with bind mounts needs `vm_binds` too, and in a pod `vm_unbind`.
 
 A pod that a program runs with `FabricDaemonRuntime` can be given more while it runs. These need the capabilities `vm_secrets`, `vm_binds` and `vm_publish` of `fabricd`, and each is refused without its own:
 
@@ -33,12 +35,12 @@ A pod that a program runs with `FabricDaemonRuntime` can be given more while it 
 - `attach_bind_mount()` mounts a file or directory of the host. The pod can write to it, and cannot move to another host from then on. The source `separate-sb://emptydir` is a new directory that goes with the pod.
 - `publish_port()` offers a port of the pod on the same port of the host's `127.0.0.1`, and with `MeshShared` on that of every host of the fabric.
 
-`containerd-shim-fabric-v2` and `fabric-docker-proxy` do not use them: the shim refuses bind mounts, and the proxy does not pass on the volumes and ports of `docker run`.
+`fabric-docker-proxy` does not pass on the volumes and ports of `docker run`.
 
 The guest agent decides what a container can ask for. These are refused:
 
 - ambient capabilities for a user other than root, since the guest agent only takes capabilities away
-- bind mounts, host devices and hooks, and with bind mounts every container the CRI creates, since it always mounts files such as `/etc/hosts`
+- shared and slave bind mounts, ID-mapped ones, bind mounts in the `/proc` of a container of a pod, host devices and hooks
 - namespaces to join, except in a pod
 - overlay mounts whose options are longer than a memory page, which happens with many image layers
 - pausing, checkpoints, resource updates and statistics

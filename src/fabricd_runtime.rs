@@ -1,6 +1,6 @@
 //! Real Tier-C [`ContainerRuntime`] backed by `fabricd`'s local Unix control socket
 //! (`DaemonControlReq::Status`, `VmBoot`, `VmBootInteractive`, `VmExec`, `VmShell`, `VmWait`, `VmList`,
-//! `VmSnapshot`, `VmStop`, `VmSignal`, `VmReplaceSecrets`, `VmAttachBind`, `VmPublishPort`).
+//! `VmSnapshot`, `VmStop`, `VmSignal`, `VmReplaceSecrets`, `VmAttachBind`, `VmDetachBind`, `VmPublishPort`).
 //!
 //! Preserves Tier C isolation: encodes/decodes the exact `minicbor` wire contract of
 //! `fabric-node::daemon` over `tokio::net::UnixStream` without depending on `fabric-node` or
@@ -158,7 +158,6 @@ enum WireReq {
         #[n(1)]
         secrets: Vec<SecretFileWire>,
     },
-    /// Its field 4, the root directory of a container, is left out: a pod of this runtime has only that of the guest.
     #[n(39)]
     VmAttachBind {
         #[n(0)]
@@ -169,6 +168,9 @@ enum WireReq {
         target: String,
         #[n(3)]
         read_only: bool,
+        /// Where the files of the container are in the guest, unless it has those of the guest itself.
+        #[n(4)]
+        root: Option<String>,
     },
     #[n(40)]
     VmPublishPort {
@@ -180,6 +182,16 @@ enum WireReq {
         guest_port: u16,
         #[n(3)]
         scope: LoopbackScopeWire,
+    },
+    /// Undoes the last `VmAttachBind` with this target and root.
+    #[n(57)]
+    VmDetachBind {
+        #[n(0)]
+        vm_id_hex: String,
+        #[n(1)]
+        target: String,
+        #[n(2)]
+        root: Option<String>,
     },
 }
 
@@ -224,6 +236,8 @@ impl From<LoopbackScope> for LoopbackScopeWire {
 const VM_SECRETS: &str = "vm_secrets";
 /// `VmAttachBind`.
 const VM_BINDS: &str = "vm_binds";
+/// `VmDetachBind`, and binds below the `/dev` of a container that has its own files.
+const VM_UNBIND: &str = "vm_unbind";
 /// `VmPublishPort`.
 const VM_PUBLISH: &str = "vm_publish";
 
@@ -329,6 +343,14 @@ struct LiveState {
     booting: BTreeSet<String>,
     execs: BTreeMap<[u8; 16], (String, ExecProcess)>,
     exec_seq: u64,
+}
+
+/// A file or directory of the host of `fabricd` that a container has at a path of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostBind {
+    pub source: PathBuf,
+    pub target: String,
+    pub read_only: bool,
 }
 
 /// Configuration for [`FabricDaemonRuntime`].
@@ -802,6 +824,43 @@ impl FabricDaemonRuntime {
         }
     }
 
+    /// Mount `bind` in a running pod, whose microVM stays on this host for as long as it has it. `root` is where the files of a container are in the guest, if that has its own.
+    ///
+    /// Fails with `Unsupported` for a container with a `root` if [`Self::detach_bind`] could not take it away again.
+    pub async fn attach_bind(
+        &self,
+        pod_id: &str,
+        bind: &HostBind,
+        root: Option<&str>,
+    ) -> FabricResult<()> {
+        if root.is_some() {
+            self.require_capabilities(&[VM_UNBIND]).await?;
+        }
+        let request = WireReq::VmAttachBind {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            source: bind.source.display().to_string(),
+            target: bind.target.clone(),
+            read_only: bind.read_only,
+            root: root.map(str::to_string),
+        };
+        self.give(VM_BINDS, &request).await
+    }
+
+    /// Take away what [`Self::attach_bind`] mounted last at `target` in `root`.
+    pub async fn detach_bind(
+        &self,
+        pod_id: &str,
+        target: &str,
+        root: Option<&str>,
+    ) -> FabricResult<()> {
+        let request = WireReq::VmDetachBind {
+            vm_id_hex: self.vm_of(pod_id).await?,
+            target: target.to_string(),
+            root: root.map(str::to_string),
+        };
+        self.give(VM_UNBIND, &request).await
+    }
+
     /// Make a directory of this host for an `emptyDir` of a running pod. It is removed once the pod has stopped.
     async fn empty_dir(&self, pod_id: &str) -> FabricResult<PathBuf> {
         let mut live = self.live.lock().await;
@@ -1146,19 +1205,16 @@ impl ContainerRuntime for FabricDaemonRuntime {
 
     /// Mount `src`, an absolute path of the host of `fabricd` or [`EMPTY_DIR_SOURCE`], at `dst` in a running pod, which can write to it. The pod stays on this host from then on.
     async fn attach_bind_mount(&self, pod_id: &str, src: &str, dst: &str) -> FabricResult<()> {
-        let vm_id_hex = self.vm_of(pod_id).await?;
-        let source = if src == EMPTY_DIR_SOURCE {
-            self.empty_dir(pod_id).await?.display().to_string()
-        } else {
-            src.to_string()
-        };
-        let request = WireReq::VmAttachBind {
-            vm_id_hex,
-            source,
+        let bind = HostBind {
+            source: if src == EMPTY_DIR_SOURCE {
+                self.empty_dir(pod_id).await?
+            } else {
+                src.into()
+            },
             target: dst.to_string(),
             read_only: false,
         };
-        self.give(VM_BINDS, &request).await
+        self.attach_bind(pod_id, &bind, None).await
     }
 
     /// Offer `port` of a running pod on the same port of `127.0.0.1` of this host, or with `MeshShared` of every host of the fabric, until the pod ends. A host that `fabricd` cannot reach offers it once it can.

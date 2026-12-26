@@ -43,7 +43,8 @@ pub use docker_sock::{
 };
 #[cfg(unix)]
 pub use fabricd_runtime::{
-    DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, LiveContainerRunner, RunCommandSpec,
+    DaemonVmInfoWire, FabricDaemonConfig, FabricDaemonRuntime, HostBind, LiveContainerRunner,
+    RunCommandSpec,
 };
 #[cfg(unix)]
 pub use guest_exec::{

@@ -4,12 +4,12 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::task::{exec_spec, soon, Bundle, ShimServer, PATIENCE};
 use common::{
-    text, texts, variables, Guest, Request, Value, VM_BOOT_INTERACTIVE, VM_ID, VM_SHELL, VM_SIGNAL,
-    VM_STOP,
+    text, texts, variables, Guest, Request, Value, CAPABILITIES, GIVING, REFUSED_TARGET,
+    VM_ATTACH_BIND, VM_BOOT_INTERACTIVE, VM_DETACH_BIND, VM_ID, VM_SHELL, VM_SIGNAL, VM_STOP,
 };
 use containerd_shim_protos::api;
 use containerd_shim_protos::protobuf::MessageField;
@@ -71,6 +71,18 @@ impl Pod {
             std::fs::write(bundle.path.join("rootfs").join(name), id).expect("a file of its own");
         }
         bundle.join_pod("pod", args);
+        bundle
+    }
+
+    /// As [`Self::bundle`], for a container that has `mounts`, each a source, a target and `ro` or `rw`.
+    fn bundle_with(&self, id: &str, args: &[&str], mounts: &[(&Path, &str, &str)]) -> Bundle {
+        let bundle = self.bundle(id, args);
+        bundle.change(|config| {
+            let mounts = mounts.iter().map(|(source, target, access)| {
+                json!({"destination": target, "type": "bind", "source": source, "options": ["rbind", access]})
+            });
+            config["mounts"] = mounts.collect();
+        });
         bundle
     }
 
@@ -170,13 +182,27 @@ impl Pod {
         self.shim.client.kill(ctx(), &request).await.map(drop)
     }
 
-    async fn delete(&self, id: &str) -> u32 {
+    async fn try_delete(&self, id: &str) -> ttrpc::Result<u32> {
         let request = api::DeleteRequest {
             id: id.into(),
             ..Default::default()
         };
-        let deleted = self.shim.client.delete(ctx(), &request).await;
-        deleted.expect("delete").exit_status
+        let deleted = self.shim.client.delete(ctx(), &request).await?;
+        Ok(deleted.exit_status)
+    }
+
+    async fn delete(&self, id: &str) -> u32 {
+        self.try_delete(id).await.expect("delete")
+    }
+
+    /// The requests of the kind `op`, each without the microVM it names.
+    fn changes(&self, op: u32) -> Vec<Vec<Value>> {
+        let requests = self.shim.fabricd.requests(op).into_iter();
+        let fields = requests.map(|request| {
+            assert_eq!(request.field(0), &text(VM_ID));
+            request.fields[1..].to_vec()
+        });
+        fields.collect()
     }
 
     async fn is_task_running(&self, id: &str) -> bool {
@@ -285,6 +311,116 @@ async fn a_container_of_a_pod_runs_in_its_own_image() {
     // The first process of a container too, and not only its execs.
     pod.run("job", &["holds", "/only-job", "job"]).await;
     assert_eq!(pod.event().await, "/tasks/exit job job 0");
+}
+
+/// The files of the host that a container has are there before its first process, only for it, and only until it is deleted.
+#[tokio::test]
+async fn a_container_of_a_pod_has_the_files_of_the_host_that_it_mounts() {
+    let mut pod = Pod::running().await;
+    let host = pod.dir.path().join("host");
+    std::fs::create_dir(&host).expect("directory");
+    std::fs::write(host.join("conf"), "of the host").expect("write");
+    let hosts = pod.dir.path().join("hosts");
+    std::fs::write(&hosts, "127.0.0.1 localhost").expect("write");
+    let mounts = [
+        (host.as_path(), "/data", "rw"),
+        (hosts.as_path(), "/etc/hosts", "ro"),
+    ];
+
+    for round in 1..=2 {
+        let bundle = pod.bundle_with("job", &["holds", "/data/conf", "of the host"], &mounts);
+        pod.create_in(&bundle, "job").await.expect("create");
+        assert_eq!(pod.event().await, "/tasks/create job ");
+        assert_eq!(pod.shim.fabricd.bound(), ["/data", "/etc/hosts"]);
+        pod.try_start("job", "").await.expect("start");
+        assert_eq!(pod.event().await, "/tasks/start job");
+        assert_eq!(pod.event().await, "/tasks/exit job job 0");
+        let seen = ["holds", "/etc/hosts", "127.0.0.1 localhost"];
+        pod.exec("pod", &format!("look-{round}"), &seen).await;
+        assert_eq!(pod.event().await, format!("/tasks/exit pod look-{round} 2"));
+
+        assert_eq!(pod.delete("job").await, 0);
+        assert_eq!(pod.event().await, "/tasks/delete job 0");
+        assert_eq!(pod.shim.fabricd.bound(), Vec::<String>::new());
+        std::fs::remove_dir_all(&bundle.path).expect("remove the bundle");
+        std::fs::remove_dir_all(pod.dir.path().join("job-work")).expect("remove its work");
+    }
+    let root = text("/workspace/job");
+    let path = |path: &Path| text(path.to_str().expect("text"));
+    let attached = [
+        vec![path(&host), text("/data"), Value::Bool(false), root.clone()],
+        vec![
+            path(&hosts),
+            text("/etc/hosts"),
+            Value::Bool(true),
+            root.clone(),
+        ],
+    ];
+    assert_eq!(pod.changes(VM_ATTACH_BIND)[..2], attached);
+    // One can be mounted on another, so the last goes first.
+    let detached = [
+        vec![text("/etc/hosts"), root.clone()],
+        vec![text("/data"), root],
+    ];
+    assert_eq!(pod.changes(VM_DETACH_BIND)[..2], detached);
+    assert_eq!(std::fs::read_dir(&host).expect("host").count(), 1);
+}
+
+#[tokio::test]
+async fn a_container_of_a_pod_that_lacks_a_file_of_the_host_leaves_nothing_behind() {
+    let pod = Pod::running().await;
+    let host = pod.dir.path();
+    let mounts = [
+        (host, "/a", "rw"),
+        (host, "/b", "rw"),
+        (host, REFUSED_TARGET, "rw"),
+    ];
+    let bundle = pod.bundle_with("web", &["serve"], &mounts);
+    let refused = pod.create_in(&bundle, "web").await.expect_err("create");
+    assert!(
+        refused.to_string().contains("cannot mount this"),
+        "{refused}"
+    );
+    assert_eq!(pod.changes(VM_ATTACH_BIND).len(), 3);
+    assert_eq!(pod.shim.fabricd.bound(), Vec::<String>::new());
+    assert_eq!(std::fs::read_dir(pod.share()).expect("share").count(), 0);
+
+    // One that could not be taken away again is not mounted, and others still run.
+    let known = [&CAPABILITIES[..], &GIVING].concat();
+    pod.shim.fabricd.report(Some(known));
+    let refused = pod.create_in(&bundle, "web").await.expect_err("create");
+    assert!(refused.to_string().contains("vm_unbind"), "{refused}");
+    assert_eq!(pod.changes(VM_ATTACH_BIND).len(), 3);
+    pod.try_create("db", &["serve"]).await.expect("create");
+}
+
+#[tokio::test]
+async fn deleting_a_container_goes_on_with_the_mounts_that_are_left() {
+    let mut pod = Pod::running().await;
+    let host = pod.dir.path().to_path_buf();
+    for id in ["web", "db"] {
+        let mounts = [(host.as_path(), "/a", "rw"), (host.as_path(), "/b", "rw")];
+        let bundle = pod.bundle_with(id, &["holds", "/none", ""], &mounts);
+        pod.create_in(&bundle, id).await.expect("create");
+        pod.event().await;
+        pod.try_start(id, "").await.expect("start");
+        pod.event().await;
+        assert_eq!(pod.event().await, format!("/tasks/exit {id} {id} 2"));
+    }
+    pod.shim.fabricd.refuse_gifts(true);
+    pod.try_delete("web").await.expect_err("delete");
+    assert!(pod.share().join("web").is_dir(), "its files are in use");
+    pod.shim.fabricd.refuse_gifts(false);
+    pod.delete("web").await;
+    assert_eq!(pod.event().await, "/tasks/delete web 2");
+    assert_eq!(pod.changes(VM_DETACH_BIND).len(), 3);
+    assert_eq!(pod.shim.fabricd.bound(), ["/a", "/b"]);
+
+    // What a microVM had is gone with it.
+    pod.kill("pod", 9).await.expect("kill");
+    assert_eq!(pod.event().await, "/tasks/exit pod pod 137");
+    pod.delete("db").await;
+    assert_eq!(pod.changes(VM_DETACH_BIND).len(), 3);
 }
 
 /// The PID namespace that `shell` asks for: whether it is one of its own, and the command whose namespace it is otherwise.

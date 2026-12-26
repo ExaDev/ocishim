@@ -22,11 +22,11 @@ use super::proto::{
     TaskExecAdded, TaskExecStarted, TaskExit, TaskIo, TaskStart, TaskStatus, WaitResponse,
 };
 use super::rootfs;
-use super::share::Share;
+use super::share::{guest_root, Share};
 use super::spec::{self, Command, Pids, Place};
 use super::stdio::{Input, Output, StdioPaths};
 use super::ttrpc::{Code, Service};
-use crate::fabricd_runtime::FabricDaemonRuntime;
+use crate::fabricd_runtime::{FabricDaemonRuntime, HostBind};
 use crate::guest_exec::{ExecEvent, ExecEvents, ExecInput, PidNamespace};
 use crate::initramfs::Rootfs;
 
@@ -136,6 +136,8 @@ struct Task {
     /// Whether the container is ending, so that no more execs may start.
     ending: AtomicBool,
     vm: Arc<MicroVm>,
+    /// What it has of the host, in the order in which that was mounted.
+    binds: Mutex<Vec<HostBind>>,
 }
 
 impl Task {
@@ -269,6 +271,17 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Status::new(Code::Unknown, format!("prepare the container: {e}")))?
 }
 
+/// Remove the files of a container from the microVM of its sandbox.
+async fn remove_files(vm: &Arc<MicroVm>, container: &str) -> Result<(), Status> {
+    let (vm, container) = (Arc::clone(vm), container.to_string());
+    blocking(move || {
+        vm.share
+            .as_ref()
+            .map_or(Ok(()), |share| share.remove(&container))
+    })
+    .await
+}
+
 fn exit_of(state: State) -> (u32, Option<prost_types::Timestamp>) {
     match state {
         State::Stopped { code, at } => (code, Some(at.into())),
@@ -369,7 +382,7 @@ impl Shared {
             }),
         };
         let tree = {
-            let (root, mounts) = (container.root, request.rootfs.clone());
+            let (root, mounts) = (container.root.clone(), request.rootfs.clone());
             blocking(move || rootfs::read(&root, &mounts)).await?
         };
         if let Place::Pod { sandbox } = &container.place {
@@ -382,6 +395,14 @@ impl Shared {
         } else {
             let shared = vm.share.as_ref().map(Share::dir);
             self.boot(&request.id, &bundle, tree, shared).await?;
+        }
+        if let Err(e) = self.attach(&vm.owner, &container).await {
+            if matches!(container.place, Place::Pod { .. }) {
+                remove_files(&vm, &request.id).await?;
+            } else {
+                self.runtime.stop_container_vm(&request.id).await?;
+            }
+            return Err(e);
         }
         Ok(Task {
             bundle,
@@ -400,7 +421,39 @@ impl Shared {
             execs: Mutex::default(),
             ending: AtomicBool::new(false),
             vm,
+            binds: Mutex::new(container.binds),
         })
+    }
+
+    /// Mount what `container` has of the host in the microVM of `owner`, all of it or nothing.
+    async fn attach(&self, owner: &str, container: &spec::Container) -> Result<(), Status> {
+        let root = container.command.guest.root.as_deref();
+        let mut attached = Vec::new();
+        for bind in &container.binds {
+            if let Err(e) = self.runtime.attach_bind(owner, bind, root).await {
+                if let Err(left) = self.detach(owner, root, &mut attached).await {
+                    self.log
+                        .error(&format!("take the mounts of the host away: {left}"));
+                }
+                return Err(e.into());
+            }
+            attached.push(bind.clone());
+        }
+        Ok(())
+    }
+
+    /// Unmount `binds` from the microVM of `owner`, the last one first, and leave those there that could not be.
+    async fn detach(
+        &self,
+        owner: &str,
+        root: Option<&str>,
+        binds: &mut Vec<HostBind>,
+    ) -> FabricResult<()> {
+        while let Some(bind) = binds.last() {
+            self.runtime.detach_bind(owner, &bind.target, root).await?;
+            binds.pop();
+        }
+        Ok(())
     }
 
     async fn vm_of_sandbox(&self, sandbox: &str) -> Result<Arc<MicroVm>, Status> {
@@ -936,8 +989,13 @@ impl Shared {
             if process.state() == State::Created {
                 self.finish(&process, SIGNAL_EXIT + SIGKILL).await;
             }
-            let (vm, id) = (Arc::clone(&task.vm), request.id.clone());
-            blocking(move || vm.share.as_ref().map_or(Ok(()), |share| share.remove(&id))).await?;
+            // The end of the microVM is the end of its mounts too.
+            if !*task.vm.gone.borrow() {
+                let root = guest_root(&request.id);
+                let mut binds = task.binds.lock().await;
+                self.detach(&task.vm.owner, Some(&root), &mut binds).await?;
+            }
+            remove_files(&task.vm, &request.id).await?;
             self.tasks.lock().await.tasks.remove(&request.id);
         } else if request.exec_id.is_empty() {
             self.runtime.stop_container_vm(&request.id).await?;
