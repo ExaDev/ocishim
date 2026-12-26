@@ -17,20 +17,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex};
 
-use crate::fabricd_runtime::{LiveContainerRunner, RunCommandSpec};
+use crate::docker_host_config::{volume, DockerHostConfig, Refusal};
+use crate::fabricd_runtime::{HostBind, LiveContainerRunner, PublishedPort, RunCommandSpec};
 use crate::initramfs::GuestRunOutput;
 use crate::macos_docker::{DockerBuildRouter, DockerExecutionRoute};
 use crate::shim_v2::{BuildkitSecretSpec, ContainerdShimFabricV2, DockerRunRequest};
 
 const DEFAULT_CONTAINER_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DockerHostConfig {
-    #[serde(default, rename = "Binds")]
-    pub binds: Option<Vec<String>>,
-    #[serde(default, rename = "AutoRemove")]
-    pub auto_remove: bool,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerCreateBody {
@@ -77,14 +70,19 @@ impl DockerCreateBody {
         }
     }
 
-    fn all_binds(&self) -> Vec<String> {
-        let mut out = self.binds.clone();
-        if let Some(hc) = &self.host_config {
-            if let Some(b) = &hc.binds {
-                out.extend(b.iter().cloned());
-            }
+    fn host_binds(&self) -> Result<Vec<HostBind>, Refusal> {
+        let own = self.binds.iter().map(|text| volume(text));
+        let mut binds = own.collect::<Result<Vec<_>, _>>()?;
+        if let Some(config) = &self.host_config {
+            binds.extend(config.host_binds()?);
         }
-        out
+        Ok(binds)
+    }
+
+    fn published_ports(&self) -> Result<Vec<PublishedPort>, Refusal> {
+        self.host_config
+            .as_ref()
+            .map_or(Ok(Vec::new()), DockerHostConfig::published_ports)
     }
 
     fn parsed_env(&self) -> Vec<(String, String)> {
@@ -159,6 +157,8 @@ struct LiveContainerSpec {
     platform_arch: Option<String>,
     tty: bool,
     auto_remove: bool,
+    binds: Vec<HostBind>,
+    ports: Vec<PublishedPort>,
 }
 
 #[derive(Clone)]
@@ -173,6 +173,8 @@ struct ContainerEntry {
     summary: DockerContainerSummary,
     spec: LiveContainerSpec,
     attached: Vec<UnixStream>,
+    /// The exit code of a container that is being stopped, which cannot report one itself.
+    stopped_as: Option<i32>,
     done_tx: watch::Sender<Option<ContainerOutcome>>,
     done_rx: watch::Receiver<Option<ContainerOutcome>>,
 }
@@ -249,6 +251,71 @@ impl Drop for DockerSockServer {
         self.handle.abort();
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// How long to wait for a container to end before its microVM is stopped again, which does nothing until it has booted.
+const STOP_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Stop a container and wait for its end. Its exit code is then `code`, unless it has one already.
+async fn stop_container<C: ContainerRuntime>(
+    state: &ServerState<C>,
+    cid: &str,
+    code: i32,
+) -> (u16, &'static str, Vec<u8>) {
+    let (runner, mut done) = {
+        let mut map = state.containers.lock().await;
+        let Some(entry) = map.get_mut(cid) else {
+            return err_resp(404, &format!("unknown container '{cid}'"));
+        };
+        match &state.runner {
+            Some(runner) if entry.summary.state == "running" => {
+                entry.stopped_as = Some(code);
+                (runner, entry.done_rx.clone())
+            }
+            _ => {
+                entry.summary.state = "exited".into();
+                entry.done_tx.send_if_modified(|outcome| {
+                    let ends = outcome.is_none();
+                    if ends {
+                        *outcome = Some(ContainerOutcome {
+                            exit_code: code,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            error: None,
+                        });
+                    }
+                    ends
+                });
+                return (204, "text/plain", Vec::new());
+            }
+        }
+    };
+    loop {
+        if let Err(e) = runner.stop_vm(cid).await {
+            if let Some(entry) = state.containers.lock().await.get_mut(cid) {
+                entry.stopped_as = None;
+            }
+            return fabric_err_to_http(e);
+        }
+        // An error is the end too: that of a container that is removed with it.
+        let ended = done.wait_for(Option::is_some);
+        if tokio::time::timeout(STOP_INTERVAL, ended).await.is_ok() {
+            return (204, "text/plain", Vec::new());
+        }
+    }
+}
+
+/// The `NetworkSettings.Ports` of a container.
+fn port_map(ports: &[PublishedPort]) -> serde_json::Value {
+    let mut map = BTreeMap::<String, Vec<serde_json::Value>>::new();
+    for port in ports {
+        let bindings = map.entry(format!("{}/tcp", port.guest_port)).or_default();
+        bindings.push(serde_json::json!({
+            "HostIp": "127.0.0.1",
+            "HostPort": port.host_port.to_string(),
+        }));
+    }
+    serde_json::json!(map)
 }
 
 fn docker_multiplex_frame(stream_type: u8, payload: &[u8]) -> Vec<u8> {
@@ -440,6 +507,7 @@ async fn write_http_response(
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -447,7 +515,7 @@ async fn write_http_response(
         501 => "Not Implemented",
         _ => "Error",
     };
-    let mut head = if status == 204 {
+    let mut head = if [204, 304].contains(&status) {
         format!("HTTP/1.1 {status} {reason}\r\n")
     } else {
         format!(
@@ -561,6 +629,15 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                     return err_resp(403, &e.to_string());
                 }
             }
+            let (binds, ports) = match (req_body.host_binds(), req_body.published_ports()) {
+                (Ok(binds), Ok(ports)) => (binds, ports),
+                (Err(refusal), _) | (_, Err(refusal)) => {
+                    return match refusal {
+                        Refusal::Invalid(why) => err_resp(400, &why),
+                        Refusal::Unsupported(why) => err_resp(501, &why),
+                    }
+                }
+            };
             let platform = query
                 .get("platform")
                 .or_else(|| headers.get("x-fabric-target-platform"))
@@ -592,6 +669,8 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                     .host_config
                     .as_ref()
                     .is_some_and(|hc| hc.auto_remove),
+                binds,
+                ports,
             };
 
             // Live runner mode: ensure image resolves cleanly now (so Docker CLI gets 404/pull flow),
@@ -620,6 +699,7 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                         summary,
                         spec,
                         attached: Vec::new(),
+                        stopped_as: None,
                         done_tx,
                         done_rx,
                     },
@@ -636,13 +716,16 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                 );
             }
 
-            let bind_mounts = req_body
-                .all_binds()
+            if spec.binds.iter().any(|bind| bind.read_only) || !spec.ports.is_empty() {
+                return err_resp(
+                    501,
+                    "read-only mounts and port bindings need the runtime of fabricd",
+                );
+            }
+            let bind_mounts = spec
+                .binds
                 .iter()
-                .filter_map(|b| {
-                    b.split_once(':')
-                        .map(|(s, d)| (s.to_string(), d.to_string()))
-                })
+                .map(|bind| (bind.source.display().to_string(), bind.target.clone()))
                 .collect();
             let run_req = DockerRunRequest {
                 container_id: cid.clone(),
@@ -670,6 +753,7 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                             summary,
                             spec,
                             attached: Vec::new(),
+                            stopped_as: None,
                             done_tx,
                             done_rx,
                         },
@@ -745,7 +829,12 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                 let Some(entry) = map.get_mut(&cid) else {
                     return err_resp(404, &format!("unknown container '{cid}'"));
                 };
+                if state.runner.is_some() && entry.summary.state == "running" {
+                    return (304, "text/plain", Vec::new());
+                }
                 entry.summary.state = "running".into();
+                entry.stopped_as = None;
+                entry.done_tx.send_replace(None);
                 (
                     entry.spec.clone(),
                     entry.done_tx.clone(),
@@ -766,20 +855,35 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                             cwd_override: spec.working_dir,
                             target_arch: spec.platform_arch,
                             timeout: DEFAULT_CONTAINER_TIMEOUT,
+                            binds: spec.binds,
+                            ports: spec.ports,
                         })
                         .await;
-                    let outcome = match res {
-                        Ok(GuestRunOutput {
-                            stdout,
-                            stderr,
-                            exit_code,
-                        }) => ContainerOutcome {
+                    let stopped_as = {
+                        let map = containers_ref.containers.lock().await;
+                        map.get(&cid_bg).and_then(|entry| entry.stopped_as)
+                    };
+                    let outcome = match (res, stopped_as) {
+                        (
+                            Ok(GuestRunOutput {
+                                stdout,
+                                stderr,
+                                exit_code,
+                            }),
+                            _,
+                        ) => ContainerOutcome {
                             exit_code: exit_code.unwrap_or(0),
                             stdout,
                             stderr,
                             error: None,
                         },
-                        Err(e) => {
+                        (Err(_), Some(exit_code)) => ContainerOutcome {
+                            exit_code,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            error: None,
+                        },
+                        (Err(e), None) => {
                             let msg = format!("{e}\n");
                             ContainerOutcome {
                                 exit_code: 125,
@@ -797,12 +901,15 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                         let _ = conn.flush().await;
                         let _ = conn.shutdown().await;
                     }
-                    if let Some(entry) = containers_ref.containers.lock().await.get_mut(&cid_bg) {
+                    // The run has tried to stop the microVM. One that still runs keeps its container, for another try.
+                    let removes = spec.auto_remove && runner.stop_vm(&cid_bg).await.is_ok();
+                    let mut map = containers_ref.containers.lock().await;
+                    if let Some(entry) = map.get_mut(&cid_bg) {
                         entry.summary.state = "exited".into();
                     }
                     let _ = done_tx.send(Some(outcome));
-                    if spec.auto_remove {
-                        containers_ref.containers.lock().await.remove(&cid_bg);
+                    if removes {
+                        map.remove(&cid_bg);
                     }
                 });
             }
@@ -810,45 +917,11 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
         }
         ("POST", p) if extract_container_id(p, "/stop").is_some() => {
             let cid = extract_container_id(p, "/stop").unwrap_or_default();
-            if let Some(runner) = &state.runner {
-                let _ = runner.stop_vm(cid).await;
-            }
-            let mut map = state.containers.lock().await;
-            if let Some(entry) = map.get_mut(cid) {
-                entry.summary.state = "exited".into();
-                if entry.done_tx.borrow().is_none() {
-                    let _ = entry.done_tx.send(Some(ContainerOutcome {
-                        exit_code: 143,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        error: None,
-                    }));
-                }
-                (204, "text/plain", Vec::new())
-            } else {
-                err_resp(404, &format!("unknown container '{cid}'"))
-            }
+            stop_container(state, cid, 143).await
         }
         ("POST", p) if extract_container_id(p, "/kill").is_some() => {
             let cid = extract_container_id(p, "/kill").unwrap_or_default();
-            if let Some(runner) = &state.runner {
-                let _ = runner.stop_vm(cid).await;
-            }
-            let mut map = state.containers.lock().await;
-            if let Some(entry) = map.get_mut(cid) {
-                entry.summary.state = "exited".into();
-                if entry.done_tx.borrow().is_none() {
-                    let _ = entry.done_tx.send(Some(ContainerOutcome {
-                        exit_code: 137,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        error: None,
-                    }));
-                }
-                (204, "text/plain", Vec::new())
-            } else {
-                err_resp(404, &format!("unknown container '{cid}'"))
-            }
+            stop_container(state, cid, 137).await
         }
         ("GET", p) if extract_container_id(p, "/logs").is_some() => {
             let cid = extract_container_id(p, "/logs").unwrap_or_default();
@@ -871,6 +944,10 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
         }
         ("GET", p) if extract_container_id(p, "/json").is_some() => {
             let cid = extract_container_id(p, "/json").unwrap_or_default();
+            let ports = match &state.runner {
+                Some(runner) => runner.published_ports(cid).await,
+                None => Vec::new(),
+            };
             let map = state.containers.lock().await;
             let Some(entry) = map.get(cid) else {
                 return err_resp(404, &format!("unknown container '{cid}'"));
@@ -884,6 +961,7 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                     "Image": entry.summary.image,
                     "Tty": entry.spec.tty,
                 },
+                "NetworkSettings": { "Ports": port_map(&ports) },
                 "State": {
                     "Status": entry.summary.state,
                     "Running": entry.summary.state == "running",
@@ -897,14 +975,18 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
             if p.starts_with("/containers/") && !p["/containers/".len()..].contains('/') =>
         {
             let cid = &p["/containers/".len()..];
+            let stopped = stop_container(state, cid, 137).await;
+            if stopped.0 != 204 {
+                return stopped;
+            }
+            // The microVM of a container that ended by itself may not have stopped with it.
             if let Some(runner) = &state.runner {
-                let _ = runner.stop_vm(cid).await;
+                if let Err(e) = runner.stop_vm(cid).await {
+                    return fabric_err_to_http(e);
+                }
             }
-            if state.containers.lock().await.remove(cid).is_some() {
-                (204, "text/plain", Vec::new())
-            } else {
-                err_resp(404, &format!("unknown container '{cid}'"))
-            }
+            state.containers.lock().await.remove(cid);
+            stopped
         }
         _ => err_resp(404, &format!("unhandled Docker API route: {method} {path}")),
     }

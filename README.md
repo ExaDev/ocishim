@@ -35,7 +35,7 @@ A pod that a program runs with `FabricDaemonRuntime` can be given more while it 
 - `attach_bind_mount()` mounts a file or directory of the host. The pod can write to it, and cannot move to another host from then on. The source `separate-sb://emptydir` is a new directory that goes with the pod.
 - `publish_port()` offers a port of the pod on the same port of the host's `127.0.0.1`, and with `MeshShared` on that of every host of the fabric.
 
-`fabric-docker-proxy` does not pass on the volumes and ports of `docker run`.
+`fabric-docker-proxy` uses the last two for `docker run`: `--volume` and `--mount type=bind` mount a file or directory of the host, read-only if asked, and `--publish` offers a TCP port. That is on `127.0.0.1` unless the option names an address, and any other address is refused. Named volumes, UDP ports and `--publish-all` are refused too. The output of a container is shown when it ends.
 
 The guest agent decides what a container can ask for. These are refused:
 
