@@ -5,6 +5,10 @@
 // Each test binary compiles this module and uses its own part of it.
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod containerd;
+#[cfg(unix)]
+pub mod live;
 pub mod task;
 
 use std::collections::BTreeMap;

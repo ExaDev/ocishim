@@ -32,7 +32,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # A real containerd starts the shim and runs a container through it. `fabricd` and its microVM are a stand-in, since the guest needs a kernel and an image this repository does not have.
+  # A real containerd starts the shim and runs a container through it. `fabricd` and its microVM are a stand-in, which shows what the shim asks for.
   containerd:
     runs-on: ubuntu-latest
     steps:
@@ -44,3 +44,64 @@ jobs:
           # containerd mounts root filesystems, so it and the shim run as root.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: cargo test --test containerd -- --ignored --nocapture
+
+  # Pods in real microVMs, with the KVM of the runner. `fabricd` and what runs in the guest are built from the revision of ExaDev/fabric that `Cargo.toml` depends on.
+  live:
+    runs-on: ubuntu-latest
+    env:
+      CLOUD_HYPERVISOR_VERSION: v55.0
+      CLOUD_HYPERVISOR_SHA256: ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
+      KERNEL_VERSION: ch-release-v7.2.8-20261223
+      KERNEL_SHA256: e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the revision of fabric
+        id: fabric
+        run: |
+          set -euo pipefail
+          revision=$(cargo metadata --format-version 1 --no-deps | jq --exit-status --raw-output '[.packages[].dependencies[] | select(.name | startswith("fabric-")) | .source | capture("rev=(?<rev>[0-9a-f]+)").rev] | unique | if length == 1 then .[0] else error("fabric crates of several revisions: \(.)") end')
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ExaDev/fabric
+          ref: ${{ steps.fabric.outputs.revision }}
+          path: fabric
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fabric
+      - name: Install the VMM and the kernel
+        run: |
+          set -euo pipefail
+          releases=https://github.com/cloud-hypervisor
+          dir="$RUNNER_TEMP/live"
+          mkdir "$dir" && cd "$dir"
+          curl --fail --silent --show-error --location --output cloud-hypervisor "$releases/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          curl --fail --silent --show-error --location --output kernel "$releases/linux/releases/download/$KERNEL_VERSION/bzImage-x86_64"
+          printf '%s  %s\n' "$CLOUD_HYPERVISOR_SHA256" cloud-hypervisor "$KERNEL_SHA256" kernel | sha256sum --check
+          sudo install --mode 755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap musl-tools virtiofsd busybox-static
+          echo "FABRIC_TEST_KERNEL=$dir/kernel" >> "$GITHUB_ENV"
+          echo "FABRIC_TEST_BUSYBOX=$(command -v busybox)" >> "$GITHUB_ENV"
+      - name: Build fabricd and what runs in the guest
+        working-directory: fabric
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static -C relocation-model=static
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --locked --bin fabricd
+          cargo build --release --locked -p fabric-guest-init --bins --target "$target"
+          {
+            echo "FABRIC_TEST_FABRICD=$PWD/target/debug/fabricd"
+            echo "FABRIC_TEST_GUEST_INIT=$PWD/target/$target/release/fabric-guest-init"
+          } >> "$GITHUB_ENV"
+      - name: Run the live tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=FABRIC_TEST_FABRICD,FABRIC_TEST_KERNEL,FABRIC_TEST_GUEST_INIT,FABRIC_TEST_BUSYBOX,PATH
+        run: cargo test --no-fail-fast --test live_pod_requests --test live_containerd -- --ignored --nocapture --test-threads=1
