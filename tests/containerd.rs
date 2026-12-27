@@ -6,23 +6,14 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use common::containerd::{Containerd, Entry, Host};
 use common::task::soon;
 use common::{FakeFabricd, Guest, Value, VM_BOOT_INTERACTIVE, VM_SHELL};
-use serde_json::json;
-use sha2::{Digest, Sha256};
-use tokio::process::{Child, Command};
 
 const IMAGE: &str = "example.com/app:v1";
-
-struct Containerd {
-    dir: tempfile::TempDir,
-    process: Child,
-    fabricd: FakeFabricd,
-}
 
 fn guests(args: &[String]) -> Guest {
     match args.first().map(String::as_str) {
@@ -40,154 +31,21 @@ fn guests(args: &[String]) -> Guest {
     }
 }
 
-fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut tar = tar::Builder::new(Vec::new());
-    for (path, data) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o755);
-        header.set_size(u64::try_from(data.len()).expect("size"));
-        tar.append_data(&mut header, path, data.as_slice())
-            .expect("append");
-    }
-    tar.into_inner().expect("tar")
-}
-
-/// An OCI image layout with one uncompressed layer, as a tar file `ctr images import` reads.
-fn image() -> Vec<u8> {
-    let mut files = vec![(
-        "oci-layout".to_string(),
-        br#"{"imageLayoutVersion":"1.0.0"}"#.to_vec(),
-    )];
-    let mut blob = |media_type: &str, data: Vec<u8>| {
-        let hex: String = Sha256::digest(&data)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let descriptor = json!({
-            "mediaType": media_type, "digest": format!("sha256:{hex}"), "size": data.len()
-        });
-        files.push((format!("blobs/sha256/{hex}"), data));
-        descriptor
-    };
-    let layer = blob(
-        "application/vnd.oci.image.layer.v1.tar",
-        tar(&[("bin/app".into(), b"app-binary".to_vec())]),
-    );
-    let architecture = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    };
-    let config = json!({
-        "architecture": architecture,
-        "os": "linux",
-        "config": {"Env": ["LANG=C"], "WorkingDir": "/srv"},
-        "rootfs": {"type": "layers", "diff_ids": [layer["digest"]]}
-    });
-    let config = blob(
-        "application/vnd.oci.image.config.v1+json",
-        config.to_string().into_bytes(),
-    );
-    let manifest_type = "application/vnd.oci.image.manifest.v1+json";
-    let manifest = json!({
-        "schemaVersion": 2, "mediaType": manifest_type, "config": config, "layers": [layer]
-    });
-    let mut manifest = blob(manifest_type, manifest.to_string().into_bytes());
-    manifest["annotations"] = json!({"io.containerd.image.name": IMAGE});
-    let index = json!({"schemaVersion": 2, "manifests": [manifest]});
-    files.push(("index.json".into(), index.to_string().into_bytes()));
-    tar(&files)
-}
-
-impl Containerd {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("vmlinux"), b"kernel").expect("kernel");
-        std::fs::write(dir.path().join("init"), b"guest-init").expect("init");
-        std::fs::write(dir.path().join("config.toml"), "version = 2\n").expect("config");
-        let fabricd = FakeFabricd::start(dir.path(), Guest::Choose(guests));
-        let shim = Path::new(env!("CARGO_BIN_EXE_containerd-shim-fabric-v2"));
-        let mut path = vec![shim.parent().expect("directory").to_path_buf()];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").expect("PATH"),
-        ));
-        let process = Command::new("containerd")
-            .arg("--config")
-            .arg(dir.path().join("config.toml"))
-            .arg("--root")
-            .arg(dir.path().join("root"))
-            .arg("--state")
-            .arg(dir.path().join("state"))
-            .arg("--address")
-            .arg(dir.path().join("containerd.sock"))
-            .env("PATH", std::env::join_paths(path).expect("PATH"))
-            .env("FABRIC_DAEMON_SOCK", &fabricd.socket)
-            .env("FABRIC_KERNEL_PATH", dir.path().join("vmlinux"))
-            .env("FABRIC_GUEST_INIT_BIN", dir.path().join("init"))
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start containerd");
-        let containerd = Self {
-            dir,
-            process,
-            fabricd,
-        };
-        soon(async {
-            while !containerd.command(&["version"]).await.status.success() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await;
-        let tar = containerd.dir.path().join("image.tar");
-        std::fs::write(&tar, image()).expect("image");
-        containerd
-            .ctr(&["images", "import", &tar.display().to_string()])
-            .await;
-        containerd
-    }
-
-    async fn command(&self, args: &[&str]) -> Output {
-        let output = Command::new("ctr")
-            .arg("--address")
-            .arg(self.dir.path().join("containerd.sock"))
-            .args(args)
-            .output();
-        soon(output).await.expect("run ctr")
-    }
-
-    /// Run `ctr`, which has to succeed, and return its standard output.
-    async fn ctr(&self, args: &[&str]) -> String {
-        let output = self.command(args).await;
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "ctr {args:?}: {errors}");
-        String::from_utf8(output.stdout).expect("text")
-    }
-
-    fn mounts_below(&self) -> Vec<String> {
-        std::fs::read_to_string("/proc/self/mountinfo")
-            .expect("mountinfo")
-            .lines()
-            .filter(|line| line.contains(&self.dir.path().display().to_string()))
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn bundles(&self) -> Vec<PathBuf> {
-        let tasks = self
-            .dir
-            .path()
-            .join("state/io.containerd.runtime.v2.task/default");
-        std::fs::read_dir(tasks).map_or_else(
-            |_| Vec::new(),
-            |entries| entries.map(|entry| entry.expect("entry").path()).collect(),
-        )
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs containerd and ctr on the PATH, and root"]
 async fn containerd_runs_containers_through_the_shim() {
-    let mut containerd = Containerd::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (kernel, guest_init) = (dir.path().join("vmlinux"), dir.path().join("init"));
+    std::fs::write(&kernel, "kernel").expect("kernel");
+    std::fs::write(&guest_init, "guest-init").expect("init");
+    let fabricd = FakeFabricd::start(dir.path(), Guest::Choose(guests));
+    let host = Host {
+        fabricd: &fabricd.socket,
+        kernel: &kernel,
+        guest_init: &guest_init,
+    };
+    let images: [(&str, &[Entry]); 1] = [(IMAGE, &[Entry::file("bin/app", "app-binary")])];
+    let mut containerd = Containerd::start(host, &images).await;
     let runtime = "--runtime=io.containerd.fabric.v2";
 
     let output = containerd
@@ -201,7 +59,7 @@ async fn containerd_runs_containers_through_the_shim() {
         ),
         (Some(7), "a b", "warning")
     );
-    assert!(!containerd.fabricd.is_running());
+    assert!(!fabricd.is_running());
     assert_eq!(containerd.bundles(), Vec::<PathBuf>::new());
 
     containerd
@@ -210,11 +68,7 @@ async fn containerd_runs_containers_through_the_shim() {
     assert!(containerd.ctr(&["tasks", "ls"]).await.contains("RUNNING"));
     // The snapshot was mounted by the shim, read, and let go.
     assert_eq!(containerd.mounts_below(), Vec::<String>::new());
-    let boot = containerd
-        .fabricd
-        .requests(VM_BOOT_INTERACTIVE)
-        .pop()
-        .expect("a boot");
+    let boot = fabricd.requests(VM_BOOT_INTERACTIVE).pop().expect("a boot");
     let Value::Text(initrd) = boot.field(1) else {
         panic!("no initramfs in {boot:?}");
     };
@@ -222,11 +76,7 @@ async fn containerd_runs_containers_through_the_shim() {
     for expected in [&b"bin/app\0"[..], b"app-binary", b"guest-init"] {
         assert!(initramfs.windows(expected.len()).any(|w| w == expected));
     }
-    let shell = containerd
-        .fabricd
-        .requests(VM_SHELL)
-        .pop()
-        .expect("a shell");
+    let shell = fabricd.requests(VM_SHELL).pop().expect("a shell");
     assert_eq!(shell.field(2), &common::text("/srv"));
     assert_eq!(shell.field(1), &common::texts(&["serve"]));
     let Value::Array(env) = shell.field(6) else {
@@ -242,13 +92,9 @@ async fn containerd_runs_containers_through_the_shim() {
         (output.status.code(), output.stdout.as_slice()),
         (Some(7), b"c".as_slice())
     );
-    let exec = containerd
-        .fabricd
-        .requests(VM_SHELL)
-        .pop()
-        .expect("an exec");
+    let exec = fabricd.requests(VM_SHELL).pop().expect("an exec");
     assert_eq!(exec.field(11), shell.field(7));
-    assert!(containerd.fabricd.is_running());
+    assert!(fabricd.is_running());
 
     containerd
         .ctr(&["tasks", "kill", "-s", "SIGKILL", "two"])
@@ -259,7 +105,7 @@ async fn containerd_runs_containers_through_the_shim() {
         }
     })
     .await;
-    assert!(!containerd.fabricd.is_running());
+    assert!(!fabricd.is_running());
     // `ctr` says how the task ended when that was not with 0.
     let deleted = containerd.command(&["tasks", "delete", "two"]).await;
     let errors = String::from_utf8_lossy(&deleted.stderr);
@@ -271,11 +117,7 @@ async fn containerd_runs_containers_through_the_shim() {
     containerd
         .ctr(&["run", "-d", runtime, "--user=1000", IMAGE, "user", "serve"])
         .await;
-    let shell = containerd
-        .fabricd
-        .requests(VM_SHELL)
-        .pop()
-        .expect("a shell");
+    let shell = fabricd.requests(VM_SHELL).pop().expect("a shell");
     let Value::Map(process) = shell.field(8) else {
         panic!("no process state in {shell:?}");
     };
@@ -292,16 +134,16 @@ async fn containerd_runs_containers_through_the_shim() {
         }
     })
     .await;
-    assert!(!containerd.fabricd.is_running());
-    assert_eq!(containerd.fabricd.signals().len(), 1);
+    assert!(!fabricd.is_running());
+    assert_eq!(fabricd.signals().len(), 1);
     let deleted = containerd.command(&["tasks", "delete", "user"]).await;
     let errors = String::from_utf8_lossy(&deleted.stderr);
     assert!(deleted.status.success(), "{errors}");
     assert!(errors.contains("exit code 143"), "{errors}");
     containerd.ctr(&["containers", "delete", "user"]).await;
 
-    let boots = containerd.fabricd.requests(VM_BOOT_INTERACTIVE).len();
-    let shells = containerd.fabricd.requests(VM_SHELL).len();
+    let boots = fabricd.requests(VM_BOOT_INTERACTIVE).len();
+    let shells = fabricd.requests(VM_SHELL).len();
     for id in ["pod", "web", "db"] {
         let annotation = "--annotation=io.kubernetes.cri.sandbox-id=pod";
         let mut run = vec!["run", "-d", runtime, annotation];
@@ -317,11 +159,8 @@ async fn containerd_runs_containers_through_the_shim() {
         run.extend([IMAGE, id, "serve", id]);
         containerd.ctr(&run).await;
     }
-    assert_eq!(
-        containerd.fabricd.requests(VM_BOOT_INTERACTIVE).len(),
-        boots + 1
-    );
-    let shells = &containerd.fabricd.requests(VM_SHELL)[shells..];
+    assert_eq!(fabricd.requests(VM_BOOT_INTERACTIVE).len(), boots + 1);
+    let shells = &fabricd.requests(VM_SHELL)[shells..];
     let commands: Vec<Value> = shells.iter().map(|shell| shell.field(1).clone()).collect();
     // One of its own for each, except for the one that was told to join.
     let pids: Vec<_> = shells
@@ -343,7 +182,7 @@ async fn containerd_runs_containers_through_the_shim() {
         }
     })
     .await;
-    assert!(containerd.fabricd.is_running());
+    assert!(fabricd.is_running());
     containerd.command(&["tasks", "delete", "web"]).await;
     containerd
         .ctr(&["tasks", "kill", "-s", "SIGKILL", "pod"])
@@ -354,7 +193,7 @@ async fn containerd_runs_containers_through_the_shim() {
         }
     })
     .await;
-    assert!(!containerd.fabricd.is_running());
+    assert!(!fabricd.is_running());
     for id in ["db", "pod"] {
         let deleted = containerd.command(&["tasks", "delete", id]).await;
         let errors = String::from_utf8_lossy(&deleted.stderr);
