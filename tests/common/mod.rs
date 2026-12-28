@@ -77,6 +77,12 @@ const SHARED: &str = "/workspace";
 
 pub const VM_ID: &str = "0a0b0c0d0e0f00010203040506070809";
 
+/// The host the daemon runs on, unless a test names another.
+pub const HOST_ID: [u8; 32] = [0x7c; 32];
+
+/// The address the daemon gives a microVM that has a name.
+pub const WG_VIP: &str = "fd12:3456:789a:1:2:3:4:5";
+
 /// The root a snapshot of the microVM has.
 pub const SNAPSHOT_ROOT: [u8; 32] = [0x5a; 32];
 
@@ -246,6 +252,9 @@ struct Daemon {
     binds: Mutex<Vec<Bind>>,
     /// The capabilities it reports, or none if it is older than the list.
     capabilities: Mutex<Option<Vec<&'static str>>>,
+    host_id: Mutex<[u8; 32]>,
+    /// Whether to boot a microVM without telling its address.
+    withhold_address: Mutex<bool>,
 }
 
 pub struct FakeFabricd {
@@ -272,6 +281,8 @@ impl FakeFabricd {
             capabilities: Mutex::new(Some(
                 [&CAPABILITIES[..], &GIVING, &[UNBINDING, NETWORK]].concat(),
             )),
+            host_id: Mutex::new(HOST_ID),
+            withhold_address: Mutex::new(false),
         });
         let shared = Arc::clone(&daemon);
         let task = tokio::spawn(async move {
@@ -344,6 +355,14 @@ impl FakeFabricd {
     }
 
     /// Whether to answer `VmStop` with an error and leave the microVM running.
+    pub fn set_host_id(&self, host_id: [u8; 32]) {
+        *self.daemon.host_id.lock().expect("host id") = host_id;
+    }
+
+    pub fn withhold_address(&self) {
+        *self.daemon.withhold_address.lock().expect("address") = true;
+    }
+
     pub fn refuse_stop(&self, refuse: bool) {
         *self.daemon.refuse_stop.lock().expect("refuse_stop") = refuse;
     }
@@ -386,9 +405,9 @@ fn error(message: &str) -> Vec<u8> {
     })
 }
 
-fn vm_info(e: &mut Encoder<&mut Vec<u8>>) {
+fn vm_info(e: &mut Encoder<&mut Vec<u8>>, wg_vip: Option<&str>) {
     // Later optional fields such as the owner node are present, as they are from a real daemon.
-    e.map(7).expect("vec");
+    e.map(if wg_vip.is_some() { 8 } else { 7 }).expect("vec");
     e.u8(1).expect("vec").str(VM_ID).expect("vec");
     e.u8(2).expect("vec").str("core.kvm").expect("vec");
     e.u8(3)
@@ -399,6 +418,9 @@ fn vm_info(e: &mut Encoder<&mut Vec<u8>>) {
     e.u8(5).expect("vec").u64(256 << 20).expect("vec");
     e.u8(6).expect("vec").u64(1).expect("vec");
     e.u8(8).expect("vec").str("example-host").expect("vec");
+    if let Some(wg_vip) = wg_vip {
+        e.u8(15).expect("vec").str(wg_vip).expect("vec");
+    }
 }
 
 fn shell_bytes(kind: u32, data: &[u8]) -> Vec<u8> {
@@ -431,9 +453,12 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
             STATUS => {
                 let capabilities = daemon.capabilities.lock().expect("capabilities").clone();
                 let reply = variant(STATUS_REPLY, 1, |e| {
-                    e.map(if capabilities.is_some() { 3 } else { 2 })
+                    e.map(if capabilities.is_some() { 4 } else { 3 })
                         .expect("vec");
                     e.u8(1).expect("vec").str("example-host").expect("vec");
+                    let host_id = daemon.host_id.lock().expect("host id");
+                    let host_id: String = host_id.iter().map(|b| format!("{b:02x}")).collect();
+                    e.u8(2).expect("vec").str(&host_id).expect("vec");
                     e.u8(14).expect("vec").array(0).expect("vec");
                     if let Some(names) = &capabilities {
                         e.u8(17).expect("vec").encode(names).expect("vec");
@@ -450,14 +475,20 @@ async fn serve(mut stream: UnixStream, daemon: Arc<Daemon>) {
                     daemon.boot_initrds.lock().expect("initrds").push(initrd);
                 }
                 daemon.running.send_replace(true);
-                write_frame(&mut stream, &variant(VM_INFO, 1, vm_info)).await;
+                // Only a microVM with a name has an address.
+                let is_named = op == VM_BOOT_INTERACTIVE
+                    && matches!(request.fields.get(8), Some(Value::Text(_)));
+                let withholds = *daemon.withhold_address.lock().expect("address");
+                let wg_vip = (is_named && !withholds).then_some(WG_VIP);
+                let reply = variant(VM_INFO, 1, |e| vm_info(e, wg_vip));
+                write_frame(&mut stream, &reply).await;
             }
             VM_LIST => {
                 let running = *daemon.running.borrow();
                 let reply = variant(VM_LIST_REPLY, 1, |e| {
                     e.array(u64::from(running)).expect("vec");
                     if running {
-                        vm_info(e);
+                        vm_info(e, None);
                     }
                 });
                 write_frame(&mut stream, &reply).await;

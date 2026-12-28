@@ -150,11 +150,6 @@ async fn a_pod_boots_with_a_guest_agent_and_its_image() {
         !cmdline.contains("console="),
         "fabricd knows its runtime's console: {cmdline}"
     );
-    assert_eq!(
-        boot.fields.len(),
-        8,
-        "the optional fields 8 to 12 are left out"
-    );
     assert_eq!(boot.field(3), &Value::Int(3), "vcpus");
     assert!(
         initrd.len() < (2 << 20),
@@ -169,11 +164,85 @@ async fn a_pod_boots_with_a_guest_agent_and_its_image() {
         &Value::Null,
         "the image is the root, not a disk"
     );
+    assert_eq!(
+        boot.fields[9..],
+        vec![Value::Null; boot.fields.len() - 9],
+        "nothing else is asked for"
+    );
 
     host.runtime.stop_container_vm("pod-1").await.expect("stop");
     let [stop] = host.fabricd.requests(VM_STOP).try_into().expect("one stop");
     assert_eq!(stop.fields, [text(VM_ID)]);
     assert_eq!(work_files(&host), 0, "the initrd goes with the pod");
+}
+
+/// The name that the last microVM was booted with, which has to be one that `fabricd` accepts.
+fn booted_name(fabricd: &FakeFabricd) -> String {
+    let boots = fabricd.requests(VM_BOOT_INTERACTIVE);
+    let boot = boots.last().expect("a boot");
+    let Some(Value::Text(name)) = boot.fields.get(8) else {
+        panic!("a microVM without a name, which has no address: {boot:?}");
+    };
+    // `validate_safe_vm_name` in `fabric-node/src/daemon.rs`.
+    assert!((1..=64).contains(&name.len()), "{name}");
+    let is_safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    assert!(
+        name.bytes().all(is_safe) && !name.starts_with('.'),
+        "{name}"
+    );
+    name.clone()
+}
+
+#[tokio::test]
+async fn a_pod_has_the_address_and_the_host_that_the_daemon_reports() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    let pod = host
+        .runtime
+        .create_pod_microvm("pod-1", &image)
+        .await
+        .expect("create pod");
+    assert_eq!(pod.wg_vip.to_string(), common::WG_VIP);
+    assert_eq!(pod.host_id.0, common::HOST_ID);
+}
+
+/// The address of a microVM comes from its name, so two with one name would have one address.
+#[tokio::test]
+async fn microvms_of_one_id_have_names_of_their_own() {
+    let odd_id = "a pod/with:other characters";
+    let mut names = std::collections::BTreeSet::new();
+    for host_id in [common::HOST_ID, [0x11; 32]] {
+        let host = host(Guest::Echo { exit_code: 0 }).await;
+        host.fabricd.set_host_id(host_id);
+        let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+        for pod_id in ["pod-1", odd_id] {
+            let created = host.runtime.create_pod_microvm(pod_id, &image).await;
+            created.expect("create pod");
+            names.insert(booted_name(&host.fabricd));
+        }
+        // A pod keeps its name when it starts again.
+        let name = booted_name(&host.fabricd);
+        host.runtime.stop_container_vm(odd_id).await.expect("stop");
+        let created = host.runtime.create_pod_microvm(odd_id, &image).await;
+        created.expect("create pod again");
+        assert_eq!(booted_name(&host.fabricd), name);
+    }
+    assert_eq!(names.len(), 4, "{names:?}");
+}
+
+#[tokio::test]
+async fn a_pod_whose_address_is_not_known_does_not_run() {
+    let host = host(Guest::Echo { exit_code: 0 }).await;
+    host.fabricd.withhold_address();
+    let image = host.runtime.resolve_oci("app:v1").await.expect("resolve");
+    let err = host
+        .runtime
+        .create_pod_microvm("pod-1", &image)
+        .await
+        .expect_err("no address");
+    assert!(err.to_string().contains("wg_vip"), "{err}");
+    assert!(!host.fabricd.is_running());
+    assert_eq!(work_files(&host), 0);
 }
 
 #[tokio::test]
@@ -1040,6 +1109,10 @@ impl Docker {
     }
 
     async fn create(&self, name: &str, host_config: serde_json::Value) -> u16 {
+        self.create_reply(name, host_config).await.0
+    }
+
+    async fn create_reply(&self, name: &str, host_config: serde_json::Value) -> (u16, Vec<u8>) {
         let body = serde_json::json!({
             "Image": "app:v1",
             "Entrypoint": ["/bin/app"],
@@ -1048,7 +1121,20 @@ impl Docker {
         let body = serde_json::to_vec(&body).expect("json");
         let path = format!("/containers/create?name={name}");
         let reply = self.client.request("POST", &path, Some(&body));
-        reply.await.expect("create").0
+        reply.await.expect("create")
+    }
+
+    /// The address of the only container, which the list and the container itself agree on.
+    async fn address(&self, name: &str) -> serde_json::Value {
+        let reply = self.client.request("GET", "/containers/json", None);
+        let list: serde_json::Value =
+            serde_json::from_slice(&reply.await.expect("list").1).expect("json");
+        let address = list[0]["wg_vip"].clone();
+        let network = &self.inspect(name).await["NetworkSettings"];
+        // Docker has an empty string for no address.
+        let expected = address.as_str().unwrap_or_default();
+        assert_eq!(network["GlobalIPv6Address"], expected);
+        address
     }
 
     async fn inspect(&self, name: &str) -> serde_json::Value {
@@ -1072,7 +1158,11 @@ async fn docker_run_has_its_volume_and_ports_until_it_is_stopped() {
         "Binds": [format!("{}:/data:ro", dir.path().display())],
         "PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "0"}]},
     });
-    assert_eq!(docker.create("web", config).await, 201);
+    let (status, created) = docker.create_reply("web", config).await;
+    assert_eq!(status, 201);
+    let created: serde_json::Value = serde_json::from_slice(&created).expect("json");
+    assert_eq!(created["wg_vip"], serde_json::Value::Null);
+    assert_eq!(docker.address("web").await, serde_json::Value::Null);
     assert_eq!(docker.post("/containers/web/start").await, 204);
     assert_eq!(docker.post("/containers/web/start").await, 304);
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -1083,6 +1173,7 @@ async fn docker_run_has_its_volume_and_ports_until_it_is_stopped() {
     .await
     .expect("the command starts");
     assert_eq!(fabricd.bound(), ["/data"]);
+    assert_eq!(docker.address("web").await, common::WG_VIP);
     let web = docker.inspect("web").await;
     assert_eq!(web["State"]["Running"], true);
     assert_eq!(
@@ -1104,6 +1195,7 @@ async fn docker_run_has_its_volume_and_ports_until_it_is_stopped() {
     assert_eq!(web["State"]["ExitCode"], 143);
     assert_eq!(web["State"]["Error"], "");
     assert_eq!(web["NetworkSettings"]["Ports"], serde_json::json!({}));
+    assert_eq!(docker.address("web").await, serde_json::Value::Null);
 }
 
 /// The container has its result by then.
