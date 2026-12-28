@@ -8,6 +8,7 @@
 //! `FabricError::Unsupported`, never sent to it or done in memory only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use fabric_schema::exec::ProcessAttributes;
 use fabric_schema::guest_rpc::GuestExecId;
-use fabric_schema::identity::{derive_entity_id, derive_wg_vip, FabricId, HostId};
+use fabric_schema::identity::{derive_entity_id, HostId};
 use fabric_schema::lease::{Digest32, StackReleaseSpec};
 use fabric_schema::runtime::{ArtifactRoot, GuestRunSpec, RuntimeId};
 use fabric_traits::{
@@ -32,7 +33,9 @@ use crate::guest_exec::{
 };
 use crate::initramfs::{build_oci_initramfs, decode_guest_run_serial, GuestRunOutput, Rootfs};
 use crate::k8s_adapters::EMPTY_DIR_SOURCE;
-use crate::oci_registry::{OciPullPolicy, OciRegistryClient, RealPulledOciImage};
+use crate::oci_registry::{
+    decode_hex, encode_hex, OciPullPolicy, OciRegistryClient, RealPulledOciImage,
+};
 
 /// Subset of `fabric_node::daemon::DaemonControlReq` matching its exact CBOR variant indices.
 #[allow(clippy::enum_variant_names)]
@@ -94,6 +97,9 @@ enum WireReq {
         workspace_dir: Option<String>,
         #[n(7)]
         enable_rosetta: bool,
+        /// `fabricd` derives the address of the microVM from it, and gives none to a microVM without a name.
+        #[n(8)]
+        vm_name: String,
         #[n(13)]
         network_namespace: Option<String>,
     },
@@ -258,6 +264,8 @@ const NEEDED: [&str; 5] = [
 #[derive(Debug, Clone, Decode)]
 #[cbor(map)]
 struct StatusWire {
+    #[n(2)]
+    host_id_hex: String,
     /// Absent from a daemon older than the list.
     #[n(17)]
     capabilities: Option<Vec<String>>,
@@ -281,6 +289,9 @@ pub struct DaemonVmInfoWire {
     pub started_at_boot_ms: u64,
     #[n(7)]
     pub last_snapshot_root: Option<Digest32>,
+    /// The address of the microVM in the fabric, if it has a name.
+    #[n(15)]
+    pub wg_vip: Option<String>,
 }
 
 /// Subset of `fabric_node::daemon::DaemonControlResp` matching its exact CBOR variant indices.
@@ -337,6 +348,8 @@ enum WireResp {
 #[derive(Debug)]
 struct LiveVm {
     vm_id_hex: String,
+    /// None for the microVM of a container command that `VmBoot` started, which has no name.
+    wg_vip: Option<Ipv6Addr>,
     initrd_path: PathBuf,
     /// Directories of this host that hold its `emptyDir` volumes.
     empty_dirs: Vec<PathBuf>,
@@ -383,8 +396,6 @@ pub struct FabricDaemonConfig {
     /// Optional registry endpoint override for isolated tests; `None` resolves real registries.
     pub registry_endpoint: Option<String>,
     pub work_dir: PathBuf,
-    pub local_host: HostId,
-    pub fabric_id: FabricId,
 }
 
 impl FabricDaemonConfig {
@@ -416,8 +427,6 @@ impl FabricDaemonConfig {
             },
             registry_endpoint: std::env::var("FABRIC_OCI_REGISTRY").ok(),
             work_dir,
-            local_host: HostId([0x41; 32]),
-            fabric_id: FabricId([0xfa, 0xb0, 0x01, 0x23, 0x45]),
         }
     }
 }
@@ -628,6 +637,7 @@ impl FabricDaemonRuntime {
             container_id.clone(),
             LiveVm {
                 vm_id_hex: vm_id_hex.clone(),
+                wg_vip: None,
                 initrd_path,
                 empty_dirs: Vec::new(),
                 ports: Vec::new(),
@@ -875,19 +885,33 @@ impl FabricDaemonRuntime {
         }
     }
 
+    async fn status(&self) -> FabricResult<StatusWire> {
+        match self.rpc(&WireReq::Status).await? {
+            WireResp::Status(status) => Ok(status),
+            WireResp::Error { message } => {
+                Err(FabricError::Transport(format!("fabricd Status: {message}")))
+            }
+            other => Err(FabricError::InvalidState(format!(
+                "unexpected Status response: {other:?}"
+            ))),
+        }
+    }
+
+    /// The host that `fabricd` runs on.
+    async fn host_id(&self) -> FabricResult<HostId> {
+        let hex = self.status().await?.host_id_hex;
+        decode_hex(&hex)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(HostId)
+            .ok_or_else(|| {
+                FabricError::InvalidState(format!("fabricd has the host id '{hex}', which is none"))
+            })
+    }
+
     /// Fail with `Unsupported` unless `fabricd` reports everything in `needed`. It skips a field it does not know, and without [`NEEDED`] would run a command as root, in another container's files or among its processes.
     async fn require_capabilities(&self, needed: &[&str]) -> FabricResult<()> {
-        let known = match self.rpc(&WireReq::Status).await? {
-            WireResp::Status(status) => status.capabilities.unwrap_or_default(),
-            WireResp::Error { message } => {
-                return Err(FabricError::Transport(format!("fabricd Status: {message}")))
-            }
-            other => {
-                return Err(FabricError::InvalidState(format!(
-                    "unexpected Status response: {other:?}"
-                )))
-            }
-        };
+        let known = self.status().await?.capabilities.unwrap_or_default();
         match needed.iter().find(|name| !known.iter().any(|k| k == *name)) {
             Some(name) => Err(FabricError::Unsupported(format!(
                 "this fabricd does not report the capability '{name}'"
@@ -1007,17 +1031,28 @@ impl FabricDaemonRuntime {
             .ok_or_else(|| FabricError::NotFound(format!("no live microVM for '{pod_id}'")))
     }
 
+    /// When this instance started, which tells it from another one.
+    fn instance(&self) -> FabricResult<[u8; 16]> {
+        self.started_at
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_nanos().to_le_bytes())
+            .map_err(|e| FabricError::InvalidState(format!("the clock is before 1970: {e}")))
+    }
+
+    /// The name of the microVM of `pod_id`. Container ids such as `fabric-ctr-0001` repeat on every host and after a restart, and `fabricd` refuses a second microVM of one name and would give both one address, so the host and this instance are part of it.
+    fn vm_name(&self, host: HostId, pod_id: &str) -> FabricResult<String> {
+        let session = [&self.instance()?[..], pod_id.as_bytes()].concat();
+        Ok(encode_hex(&derive_entity_id(&host.0, &session)?.0))
+    }
+
     /// An id for a new process of a pod, which no other process has.
     async fn next_exec_id(&self, pod_id: &str) -> FabricResult<[u8; 16]> {
-        let started_at = self
-            .started_at
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| FabricError::InvalidState(format!("the clock is before 1970: {e}")))?;
+        let instance = self.instance()?;
         let mut live = self.live.lock().await;
         live.exec_seq += 1;
         let digest = blake3::Hasher::new()
             .update(b"ocishim/exec-id/v1")
-            .update(&started_at.as_nanos().to_le_bytes())
+            .update(&instance)
             .update(&live.exec_seq.to_le_bytes())
             .update(pod_id.as_bytes())
             .finalize();
@@ -1075,20 +1110,22 @@ impl FabricDaemonRuntime {
         Ok(path)
     }
 
-    /// Boot an interactive microVM on `initrd` and keep that file for as long as the microVM lives.
+    /// Boot an interactive microVM on `initrd` and keep that file for as long as the microVM lives. Returns its address too.
     async fn boot_vm(
         &self,
         pod_id: &str,
+        host: HostId,
         kernel: &Path,
         initrd: &[u8],
         shared: Option<&Path>,
         network: Option<&Path>,
-    ) -> FabricResult<LiveVm> {
+    ) -> FabricResult<(LiveVm, Ipv6Addr)> {
         let mut needed = NEEDED.to_vec();
         needed.extend(network.map(|_| VM_NETWORK_NAMESPACE));
         self.require_capabilities(&needed).await?;
+        let vm_name = self.vm_name(host, pod_id)?;
         let initrd_path = self.write_initrd(pod_id, initrd)?;
-        let booted = self
+        let booted = match self
             .rpc(&WireReq::VmBootInteractive {
                 kernel_path: kernel.display().to_string(),
                 initrd_path: Some(initrd_path.display().to_string()),
@@ -1099,25 +1136,34 @@ impl FabricDaemonRuntime {
                 runtime_id: Some(self.cfg.runtime_id.clone()),
                 workspace_dir: shared.map(|dir| dir.display().to_string()),
                 enable_rosetta: false,
+                vm_name,
                 network_namespace: network.map(|path| path.display().to_string()),
             })
             .await
-            .and_then(|resp| match resp {
-                WireResp::VmInfo(info) => Ok(info.vm_id_hex),
-                WireResp::Error { message } => Err(FabricError::Transport(format!(
-                    "fabricd VmBootInteractive: {message}"
-                ))),
-                other => Err(FabricError::InvalidState(format!(
-                    "unexpected VmBootInteractive response: {other:?}"
-                ))),
-            });
+        {
+            Ok(WireResp::VmInfo(info)) => match address_of(&info) {
+                Ok(wg_vip) => Ok((info.vm_id_hex, wg_vip)),
+                Err(e) => Err(self.vm_stop(&info.vm_id_hex).await.err().unwrap_or(e)),
+            },
+            Ok(WireResp::Error { message }) => Err(FabricError::Transport(format!(
+                "fabricd VmBootInteractive: {message}"
+            ))),
+            Ok(other) => Err(FabricError::InvalidState(format!(
+                "unexpected VmBootInteractive response: {other:?}"
+            ))),
+            Err(e) => Err(e),
+        };
         match booted {
-            Ok(vm_id_hex) => Ok(LiveVm {
-                vm_id_hex,
-                initrd_path,
-                empty_dirs: Vec::new(),
-                ports: Vec::new(),
-            }),
+            Ok((vm_id_hex, wg_vip)) => {
+                let vm = LiveVm {
+                    vm_id_hex,
+                    wg_vip: Some(wg_vip),
+                    initrd_path,
+                    empty_dirs: Vec::new(),
+                    ports: Vec::new(),
+                };
+                Ok((vm, wg_vip))
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&initrd_path);
                 Err(e)
@@ -1134,7 +1180,7 @@ impl FabricDaemonRuntime {
         shared: Option<&Path>,
         network: Option<&Path>,
     ) -> FabricResult<RuntimeHandle> {
-        let entity_id = derive_entity_id(&self.cfg.local_host.0, pod_id.as_bytes())?;
+        let host_id = self.host_id().await?;
         let runtime_id = RuntimeId::new(&self.cfg.runtime_id)?;
         {
             let mut live = self.live.lock().await;
@@ -1144,19 +1190,23 @@ impl FabricDaemonRuntime {
                 )));
             }
         }
-        let booted = self.boot_vm(pod_id, kernel, initrd, shared, network).await;
-        {
+        let booted = self
+            .boot_vm(pod_id, host_id, kernel, initrd, shared, network)
+            .await;
+        let wg_vip = {
             let mut live = self.live.lock().await;
             live.booting.remove(pod_id);
-            live.vms.insert(pod_id.to_string(), booted?);
-        }
+            let (vm, wg_vip) = booted?;
+            live.vms.insert(pod_id.to_string(), vm);
+            wg_vip
+        };
         let mut session_id = [0u8; 16];
         session_id.copy_from_slice(&blake3::hash(pod_id.as_bytes()).as_bytes()[0..16]);
         Ok(RuntimeHandle {
             session_id,
-            host_id: self.cfg.local_host,
+            host_id,
             runtime_id,
-            wg_vip: derive_wg_vip(self.cfg.fabric_id, &entity_id),
+            wg_vip,
         })
     }
 
@@ -1181,6 +1231,16 @@ impl FabricDaemonRuntime {
         })?;
         Ok((kernel, guest_init_bin))
     }
+}
+
+/// The address that `fabricd` gave a microVM that it was given a name for.
+fn address_of(info: &DaemonVmInfoWire) -> FabricResult<Ipv6Addr> {
+    let wg_vip = info.wg_vip.as_deref().ok_or_else(|| {
+        FabricError::InvalidState("fabricd booted a microVM without a wg_vip".into())
+    })?;
+    wg_vip.parse().map_err(|e| {
+        FabricError::InvalidState(format!("fabricd returned the wg_vip '{wg_vip}': {e}"))
+    })
 }
 
 /// The memory a guest needs, besides what it runs in, to start from `initrd`: while it unpacks one it holds the archive and the files, and the files stay.
@@ -1236,6 +1296,8 @@ pub trait LiveContainerRunner: Send + Sync {
     async fn stop_vm(&self, container_id: &str) -> FabricResult<()>;
     /// The ports of a running container that the host offers, with those it chose itself.
     async fn published_ports(&self, container_id: &str) -> Vec<PublishedPort>;
+    /// The address in the fabric of the microVM of a running container, if it has one.
+    async fn wg_vip(&self, container_id: &str) -> Option<Ipv6Addr>;
 }
 
 #[async_trait]
@@ -1258,6 +1320,11 @@ impl LiveContainerRunner for FabricDaemonRuntime {
         live.vms
             .get(container_id)
             .map_or_else(Vec::new, |vm| vm.ports.clone())
+    }
+
+    async fn wg_vip(&self, container_id: &str) -> Option<Ipv6Addr> {
+        let live = self.live.lock().await;
+        live.vms.get(container_id).and_then(|vm| vm.wg_vip)
     }
 }
 
@@ -1297,6 +1364,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
     /// The process gets the user, groups, umask, signal state and limits of `spec`. Capabilities are only taken away, so a user other than root has none.
     async fn exec(&self, pod_id: &str, spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
         let route = route(&spec)?;
+        let remote_host_id = self.host_id().await?;
         let command = GuestCommand {
             env: environment(&spec),
             process: spec.process_attributes(),
@@ -1348,7 +1416,7 @@ impl ContainerRuntime for FabricDaemonRuntime {
         self.keep_exec(pod_id, exec_id, process).await?;
         Ok(ExecProcessHandle {
             exec_id,
-            remote_host_id: self.cfg.local_host,
+            remote_host_id,
             cutthrough_upgraded: false,
         })
     }

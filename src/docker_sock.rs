@@ -7,6 +7,7 @@
 //! `core.vz`/Rosetta/Linux fleet offload.
 
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +116,8 @@ pub struct DockerCreateResponse {
     #[serde(rename = "Warnings")]
     pub warnings: Vec<String>,
     pub route: DockerExecutionRoute,
-    pub wg_vip: String,
+    /// None if the microVM only starts with the container, since it has no address before that.
+    pub wg_vip: Option<Ipv6Addr>,
     pub nested_dockerd: bool,
 }
 
@@ -142,7 +144,8 @@ pub struct DockerContainerSummary {
     pub image: String,
     #[serde(rename = "State")]
     pub state: String,
-    pub wg_vip: String,
+    /// The address in the fabric of the microVM of the container, while it runs and if it has one.
+    pub wg_vip: Option<Ipv6Addr>,
     pub loopback_scope: String,
     pub nested_dockerd: bool,
 }
@@ -579,13 +582,18 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
             json_resp(200, &v)
         }
         ("GET", "/containers/json") => {
-            let list: Vec<DockerContainerSummary> = state
+            let mut list: Vec<DockerContainerSummary> = state
                 .containers
                 .lock()
                 .await
                 .values()
                 .map(|e| e.summary.clone())
                 .collect();
+            if let Some(runner) = &state.runner {
+                for container in &mut list {
+                    container.wg_vip = runner.wg_vip(&container.id).await;
+                }
+            }
             json_resp(200, &list)
         }
         ("POST", "/images/create") => {
@@ -682,13 +690,11 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                 {
                     return fabric_err_to_http(e);
                 }
-                let entity_hash = *blake3::hash(cid.as_bytes()).as_bytes();
-                let vip = format!("fd00:fab::{:02x}{:02x}", entity_hash[0], entity_hash[1]);
                 let summary = DockerContainerSummary {
                     id: cid.clone(),
                     image: req_body.image,
                     state: "created".into(),
-                    wg_vip: vip.clone(),
+                    wg_vip: None,
                     loopback_scope: format!("{:?}", LoopbackScope::Isolated),
                     nested_dockerd: false,
                 };
@@ -710,7 +716,7 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                         id: cid,
                         warnings: Vec::new(),
                         route,
-                        wg_vip: vip,
+                        wg_vip: None,
                         nested_dockerd: false,
                     },
                 );
@@ -737,12 +743,12 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
             };
             match state.shim.create_and_start(run_req).await {
                 Ok(rec) => {
-                    let vip = rec.handle.wg_vip.to_string();
+                    let wg_vip = Some(rec.handle.wg_vip);
                     let summary = DockerContainerSummary {
                         id: cid.clone(),
                         image: req_body.image,
                         state: "created".into(),
-                        wg_vip: vip.clone(),
+                        wg_vip,
                         loopback_scope: format!("{:?}", rec.effective_loopback_scope),
                         nested_dockerd: rec.nested_dockerd_present,
                     };
@@ -764,7 +770,7 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                             id: cid,
                             warnings: Vec::new(),
                             route,
-                            wg_vip: vip,
+                            wg_vip,
                             nested_dockerd: false,
                         },
                     )
@@ -944,15 +950,16 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
         }
         ("GET", p) if extract_container_id(p, "/json").is_some() => {
             let cid = extract_container_id(p, "/json").unwrap_or_default();
-            let ports = match &state.runner {
-                Some(runner) => runner.published_ports(cid).await,
-                None => Vec::new(),
+            let (ports, running_at) = match &state.runner {
+                Some(runner) => (runner.published_ports(cid).await, runner.wg_vip(cid).await),
+                None => (Vec::new(), None),
             };
             let map = state.containers.lock().await;
             let Some(entry) = map.get(cid) else {
                 return err_resp(404, &format!("unknown container '{cid}'"));
             };
             let outcome = entry.done_rx.borrow().clone();
+            let wg_vip = running_at.or(entry.summary.wg_vip);
             let v = serde_json::json!({
                 "Id": entry.summary.id,
                 "Name": format!("/{}", entry.summary.id),
@@ -961,7 +968,11 @@ async fn dispatch_docker_api<C: ContainerRuntime + 'static>(
                     "Image": entry.summary.image,
                     "Tty": entry.spec.tty,
                 },
-                "NetworkSettings": { "Ports": port_map(&ports) },
+                "NetworkSettings": {
+                    "Ports": port_map(&ports),
+                    // Docker has an empty string for no address.
+                    "GlobalIPv6Address": wg_vip.map(|ip| ip.to_string()).unwrap_or_default(),
+                },
                 "State": {
                     "Status": entry.summary.state,
                     "Running": entry.summary.state == "running",
