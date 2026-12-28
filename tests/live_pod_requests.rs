@@ -93,10 +93,12 @@ async fn a_running_pod_gets_secrets_bind_mounts_and_published_ports() {
         .resolve_oci("docker.io/library/alpine:latest")
         .await
         .expect("pull");
-    runtime
+    let pod = runtime
         .create_pod_microvm(POD, &image)
         .await
         .expect("create pod");
+    let vms = runtime.list_vms().await.expect("list");
+    assert_eq!(vms[0].wg_vip, Some(pod.wg_vip.to_string()));
 
     let secrets = |value: &str, name: &str| [(name.to_string(), value.as_bytes().to_vec())].into();
     let list = "cd /run/fabric/secrets && for f in *; do echo $f $(cat $f); done";
